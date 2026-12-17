@@ -79,6 +79,27 @@ describe('标签页工具', () => {
             expect(r.history).toEqual(['https://a.com', 'https://c.com']);
             expect(r.historyIndex).toBe(1);
         });
+
+        it('命中前一条视为后退，不追加新条目', () => {
+            const r = pushHistory(['https://a.com', 'https://b.com'], 1, 'https://a.com');
+            expect(r.history).toEqual(['https://a.com', 'https://b.com']);
+            expect(r.historyIndex).toBe(0);
+        });
+
+        it('命中后一条视为前进，不追加新条目', () => {
+            const r = pushHistory(['https://a.com', 'https://b.com'], 0, 'https://b.com');
+            expect(r.history).toEqual(['https://a.com', 'https://b.com']);
+            expect(r.historyIndex).toBe(1);
+        });
+
+        it('超过最大长度时裁剪最旧条目并同步游标', () => {
+            const history = Array.from({ length: 100 }, (_, i) => `https://e.com/${i}`);
+            const r = pushHistory(history, 99, 'https://e.com/new');
+            expect(r.history).toHaveLength(100);
+            expect(r.history[0]).toBe('https://e.com/1');
+            expect(r.history[99]).toBe('https://e.com/new');
+            expect(r.historyIndex).toBe(99);
+        });
     });
 
     describe('pickNextActiveTab', () => {

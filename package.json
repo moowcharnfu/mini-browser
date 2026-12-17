@@ -5,12 +5,14 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "preview": "vite preview --port 1421 --strictPort",
+    "build": "npm run typecheck && vite build",
+    "typecheck": "tsc --noEmit",
     "tauri": "tauri",
     "test": "npm run test:unit && npm run test:e2e",
     "test:unit": "vitest run",
     "test:e2e": "playwright test",
-    "test:performance": "playwright test tests/performance"
+    "test:performance": "playwright test -c playwright.performance.config.ts"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.0.0",

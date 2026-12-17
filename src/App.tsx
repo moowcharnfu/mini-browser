@@ -4,11 +4,10 @@ import { listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
     Tab,
-    BLANK_URL,
+    MAX_TABS,
     defaultTab,
     deriveTabTitle,
     isBlankUrl,
-    nextTabId,
     pickNextActiveTab,
     pushHistory,
 } from './utils/tab';
@@ -34,11 +33,38 @@ export default function App() {
     const activeTabIdRef = useRef(activeTabId);
     activeTabIdRef.current = activeTabId;
     const contentRef = useRef<HTMLDivElement>(null);
+    const addressInputRef = useRef<HTMLInputElement>(null);
+    const loadingTabsRef = useRef<Set<number>>(new Set());
+    const nextIdRef = useRef(2);
+    // 同步维护标签总数，避免并发 popup 读到未 flush 的 tabsRef 绕过 MAX_TABS
+    const tabCountRef = useRef(1);
+
+    const markTabLoading = useCallback((tabId: number, value: boolean) => {
+        if (value) {
+            loadingTabsRef.current.add(tabId);
+        } else {
+            loadingTabsRef.current.delete(tabId);
+        }
+        if (tabId === activeTabIdRef.current) {
+            setLoading(value);
+        }
+    }, []);
+
+    // 单调分配标签 id，避免并发新建（多个 popup 同 tick 到达）读到同一份陈旧 tabsRef 生成重复 id
+    const allocateTabId = useCallback(() => {
+        const maxExisting = tabsRef.current.reduce((max, t) => Math.max(max, t.id), 0);
+        const id = Math.max(nextIdRef.current, maxExisting + 1);
+        nextIdRef.current = id + 1;
+        return id;
+    }, []);
 
     // Listen for URL changes from content webviews
     useEffect(() => {
         const unlisten = listen<{ tab_id: number; url: string }>('browser://url-changed', (e) => {
             const { tab_id, url } = e.payload;
+            // 用户正在编辑当前标签的地址栏时，不用页面回传的 URL 覆盖输入内容
+            const editing = tab_id === activeTabIdRef.current
+                && document.activeElement === addressInputRef.current;
             setTabs((prev) =>
                 prev.map((t) => {
                     if (t.id !== tab_id) return t;
@@ -47,7 +73,7 @@ export default function App() {
                         ...t,
                         url,
                         title: deriveTabTitle(url),
-                        addressInput: url,
+                        addressInput: editing ? t.addressInput : url,
                         history: next.history,
                         historyIndex: next.historyIndex,
                     };
@@ -61,6 +87,11 @@ export default function App() {
     useEffect(() => {
         const unlisten = listen<{ tab_id: number; loading: boolean }>('browser://loading', (e) => {
             const { tab_id, loading: isLoading } = e.payload;
+            if (isLoading) {
+                loadingTabsRef.current.add(tab_id);
+            } else {
+                loadingTabsRef.current.delete(tab_id);
+            }
             if (tab_id === activeTabIdRef.current) {
                 setLoading(isLoading);
             }
@@ -70,7 +101,9 @@ export default function App() {
 
     // 初始标签：挂载即创建，避免首帧 activeTabId 与标签 id 不一致导致地址栏不可输入
     useEffect(() => {
-        const id = nextTabId([]);
+        const id = 1;
+        nextIdRef.current = Math.max(nextIdRef.current, id + 1);
+        tabCountRef.current = 1;
         console.log('[diag] init: setting state for tab', { id });
         setTabs([defaultTab(id)]);
         setActiveTabId(id);
@@ -104,28 +137,33 @@ export default function App() {
     }, []);
 
     // 创建 tab 或重建被 LRU 淘汰的 WebView
-    // about:blank 时不创建 webview（欢迎页和 webview 互斥）
-    const ensureWebview = useCallback(async (tabId: number): Promise<boolean> => {
+    // about:blank 时不创建 webview（欢迎页和 webview 互斥），但仍通知 Rust 切换 active
+    const ensureWebview = useCallback(async (tabId: number, tabOverride?: Tab, focusPage = false): Promise<boolean> => {
         // Linux 没有子 webview，所有页面在主 webview 中加载
         if (isLinux) return false;
-        const tab = tabsRef.current.find((t) => t.id === tabId);
-        if (tab && isBlankUrl(tab.url)) {
-            console.log('[diag] ensureWebview: about:blank, skip webview creation');
+        const tab = tabOverride ?? tabsRef.current.find((t) => t.id === tabId);
+        if (!tab) {
+            console.error('[diag] ensureWebview: tab not found', tabId);
             return false;
         }
-        const result = await invoke<{ tab_id: number; needs_recreate: boolean }>('activate_tab', { activeTabId: tabId });
+        if (isBlankUrl(tab.url)) {
+            console.log('[diag] ensureWebview: about:blank, activate without webview');
+            await invoke('activate_tab', { activeTabId: tabId, focus: false });
+            return false;
+        }
+        const result = await invoke<{ tab_id: number; needs_recreate: boolean }>('activate_tab', { activeTabId: tabId, focus: focusPage });
         if (result.needs_recreate) {
             const el = contentRef.current;
             const rect = el?.getBoundingClientRect();
             await invoke('create_tab', {
                 tabId,
-                url: tab?.url ?? BLANK_URL,
+                url: tab.url,
                 x: Math.round(rect?.left ?? 0),
                 y: Math.round(rect?.top ?? 0),
                 width: Math.round(rect?.width ?? 1200),
                 height: Math.round(rect?.height ?? 800),
             });
-            await invoke('activate_tab', { activeTabId: tabId });
+            await invoke('activate_tab', { activeTabId: tabId, focus: focusPage });
             return true;
         }
         return false;
@@ -133,72 +171,128 @@ export default function App() {
 
     // 导航：地址栏输入的原始文本交给 Rust 归一化（URL / 搜索词判定只有一份实现）
     const navigate = useCallback(async (url?: string) => {
-        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        const tabId = activeTabIdRef.current;
+        const tab = tabsRef.current.find((t) => t.id === tabId);
         const raw = (url ?? tab?.addressInput ?? '').trim();
         if (!raw || !tab) return;
 
-        setLoading(true);
+        markTabLoading(tabId, true);
         try {
             // Linux: 主 webview 直接导航，无需 ensureWebview
             if (!isLinux) {
-                await ensureWebview(activeTabIdRef.current);
+                await ensureWebview(tabId);
             }
-            await invoke('navigate_to_url', { tabId: activeTabIdRef.current, url: raw });
+            await invoke('navigate_to_url', { tabId, url: raw });
         } catch (err) {
             // 导航失败（如达到标签上限）必须复位 loading，否则进度条永久显示
             console.error('[diag] navigate failed:', err);
-            setLoading(false);
+            markTabLoading(tabId, false);
         }
-    }, [ensureWebview]);
+    }, [ensureWebview, markTabLoading]);
 
     const reload = useCallback(async () => {
-        setLoading(true);
-        await invoke('reload_tab', { tabId: activeTabIdRef.current });
-    }, []);
+        const tabId = activeTabIdRef.current;
+        const tab = tabsRef.current.find((t) => t.id === tabId);
+        if (!tab || isBlankUrl(tab.url)) return;
+        markTabLoading(tabId, true);
+        try {
+            await invoke('reload_tab', { tabId });
+        } catch (err) {
+            console.error('[diag] reload failed:', err);
+            markTabLoading(tabId, false);
+        }
+    }, [markTabLoading]);
 
     const goBack = useCallback(async () => {
-        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        const tabId = activeTabIdRef.current;
+        const tab = tabsRef.current.find((t) => t.id === tabId);
         if (tab && tab.historyIndex > 0) {
-            await invoke('go_back_tab', { tabId: activeTabIdRef.current });
-            setTabs((prev) =>
-                prev.map((t) =>
-                    t.id === activeTabIdRef.current ? { ...t, historyIndex: t.historyIndex - 1 } : t,
-                ),
-            );
+            const fromIndex = tab.historyIndex;
+            try {
+                await invoke('go_back_tab', { tabId });
+                setTabs((prev) =>
+                    prev.map((t) =>
+                        t.id === tabId && t.historyIndex === fromIndex
+                            ? { ...t, historyIndex: t.historyIndex - 1 }
+                            : t,
+                    ),
+                );
+            } catch (err) {
+                console.error('[diag] goBack failed:', err);
+            }
         }
     }, []);
 
     const goForward = useCallback(async () => {
-        const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        const tabId = activeTabIdRef.current;
+        const tab = tabsRef.current.find((t) => t.id === tabId);
         if (tab && tab.historyIndex < tab.history.length - 1) {
-            await invoke('go_forward_tab', { tabId: activeTabIdRef.current });
-            setTabs((prev) =>
-                prev.map((t) =>
-                    t.id === activeTabIdRef.current ? { ...t, historyIndex: t.historyIndex + 1 } : t,
-                ),
-            );
+            const fromIndex = tab.historyIndex;
+            try {
+                await invoke('go_forward_tab', { tabId });
+                setTabs((prev) =>
+                    prev.map((t) =>
+                        t.id === tabId && t.historyIndex === fromIndex
+                            ? { ...t, historyIndex: t.historyIndex + 1 }
+                            : t,
+                    ),
+                );
+            } catch (err) {
+                console.error('[diag] goForward failed:', err);
+            }
         }
     }, []);
 
     const newTab = useCallback(async (url?: string) => {
-        const id = nextTabId(tabsRef.current);
-        if (url && !isBlankUrl(url)) {
-            // 弹出窗口/新标签页：直接创建带 URL 的 tab
-            setTabs((prev) => [...prev, { ...defaultTab(id), url, addressInput: url, title: deriveTabTitle(url) }]);
-            setActiveTabId(id);
-            setLoading(true);
-            // 确保 webview 已创建再导航（非 Linux）
-            if (!isLinux) {
-                await ensureWebview(id);
-            }
-            await invoke('navigate_to_url', { tabId: id, url });
-        } else {
-            // about:blank 时不创建 webview（欢迎页和 webview 互斥）
-            setTabs((prev) => [...prev, defaultTab(id)]);
-            setActiveTabId(id);
-            setLoading(false);
+        if (tabCountRef.current >= MAX_TABS) {
+            console.warn('[diag] newTab: reached MAX_TABS', MAX_TABS);
+            return;
         }
-    }, [ensureWebview]);
+        tabCountRef.current += 1;
+        const id = allocateTabId();
+        if (url && !isBlankUrl(url)) {
+            // 弹出窗口/新标签页：初始历史即目标 URL，避免多出一条 about:blank
+            const tab: Tab = {
+                ...defaultTab(id),
+                url,
+                addressInput: url,
+                title: deriveTabTitle(url),
+                history: [url],
+                historyIndex: 0,
+            };
+            setTabs((prev) => [...prev, tab]);
+            setActiveTabId(id);
+            markTabLoading(id, true);
+            try {
+                if (isLinux) {
+                    await invoke('navigate_to_url', { tabId: id, url });
+                } else {
+                    // 显式传入 tab，避免读取 setTabs 尚未 flush 的陈旧 tabsRef
+                    const created = await ensureWebview(id, tab);
+                    if (!created) {
+                        await invoke('navigate_to_url', { tabId: id, url });
+                    }
+                }
+            } catch (err) {
+                console.error('[diag] newTab failed:', err);
+                markTabLoading(id, false);
+            }
+        } else {
+            // about:blank 时不创建 webview（欢迎页和 webview 互斥），但需通知 Rust 切换 active
+            const tab = defaultTab(id);
+            setTabs((prev) => [...prev, tab]);
+            setActiveTabId(id);
+            loadingTabsRef.current.delete(id);
+            setLoading(false);
+            if (!isLinux) {
+                try {
+                    await ensureWebview(id, tab);
+                } catch (err) {
+                    console.error('[diag] newTab activate blank failed:', err);
+                }
+            }
+        }
+    }, [ensureWebview, markTabLoading, allocateTabId]);
 
     // Listen for popup requests from content webviews (window.open / target=_blank)
     useEffect(() => {
@@ -214,37 +308,61 @@ export default function App() {
         const currentTabs = tabsRef.current;
         if (currentTabs.length <= 1) return;
         const next = pickNextActiveTab(currentTabs, id);
-        await invoke('close_tab', { tabId: id });
+        try {
+            await invoke('close_tab', { tabId: id });
+        } catch (err) {
+            console.error('[diag] close_tab failed:', err);
+        }
+        loadingTabsRef.current.delete(id);
+        tabCountRef.current = Math.max(1, tabCountRef.current - 1);
         setTabs((prev) => prev.filter((t) => t.id !== id));
         if (id === activeTabIdRef.current) {
             if (next) {
                 setActiveTabId(next.id);
-                setLoading(!isBlankUrl(next.url));
+                setLoading(loadingTabsRef.current.has(next.id));
                 if (isLinux) {
                     // Linux: 导航由 Rust 侧负责（Linux 上 React 界面在首次导航后已不存在）
                     if (!isBlankUrl(next.url)) {
-                        await invoke('navigate_to_url', { tabId: next.id, url: next.url });
+                        markTabLoading(next.id, true);
+                        try {
+                            await invoke('navigate_to_url', { tabId: next.id, url: next.url });
+                        } catch (err) {
+                            console.error('[diag] closeTab navigate failed:', err);
+                            markTabLoading(next.id, false);
+                        }
                     }
                 } else {
-                    await ensureWebview(next.id);
+                    try {
+                        await ensureWebview(next.id);
+                    } catch (err) {
+                        console.error('[diag] closeTab switch failed:', err);
+                    }
                 }
             }
         }
-    }, [ensureWebview]);
+    }, [ensureWebview, markTabLoading]);
 
     const switchTab = useCallback(async (id: number, url?: string) => {
         setActiveTabId(id);
-        if (url !== undefined) {
-            setLoading(!isBlankUrl(url));
-        }
+        setLoading(loadingTabsRef.current.has(id));
         if (isLinux) {
             if (url && !isBlankUrl(url)) {
-                await invoke('navigate_to_url', { tabId: id, url });
+                markTabLoading(id, true);
+                try {
+                    await invoke('navigate_to_url', { tabId: id, url });
+                } catch (err) {
+                    console.error('[diag] switchTab navigate failed:', err);
+                    markTabLoading(id, false);
+                }
             }
         } else {
-            await ensureWebview(id);
+            try {
+                await ensureWebview(id, undefined, true);
+            } catch (err) {
+                console.error('[diag] switchTab failed:', err);
+            }
         }
-    }, [ensureWebview]);
+    }, [ensureWebview, markTabLoading]);
 
     const handleAddressInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
         const id = activeTabIdRef.current;
@@ -254,7 +372,7 @@ export default function App() {
     }, []);
 
     const openDevtools = useCallback(() => {
-        invoke('open_devtools_tab', { tabId: activeTabIdRef.current });
+        invoke('open_devtools_tab', { tabId: activeTabIdRef.current }).catch(console.error);
     }, []);
 
     // 设置面板：加载当前设置 + Escape 关闭
@@ -287,15 +405,24 @@ export default function App() {
     const toggleAutoClear = useCallback(async () => {
         const next = { ...settings, auto_clear_on_exit: !settings.auto_clear_on_exit };
         setSettings(next);
-        await invoke('set_settings', { settings: next });
+        try {
+            await invoke('set_settings', { settings: next });
+        } catch (err) {
+            console.error('[diag] set_settings failed:', err);
+        }
     }, [settings]);
 
     // 清除缓存
     const handleClearCache = useCallback(async () => {
         setClearFeedback('clearing');
-        await invoke('clear_browsing_data');
-        setClearFeedback('done');
-        setTimeout(() => setClearFeedback('idle'), 2000);
+        try {
+            await invoke('clear_browsing_data');
+            setClearFeedback('done');
+            setTimeout(() => setClearFeedback('idle'), 2000);
+        } catch (err) {
+            console.error('[diag] clear_browsing_data failed:', err);
+            setClearFeedback('idle');
+        }
     }, []);
 
     const clearAddress = useCallback(() => {
@@ -322,10 +449,10 @@ export default function App() {
                     width: Math.round(rect.width),
                     height: Math.round(rect.height),
                 }).catch(console.error);
-                // 恢复时确保 active tab 显示
+                // 恢复时确保 active tab 显示（不抢焦点，避免打断地址栏输入）
                 const id = activeTabIdRef.current;
                 if (id) {
-                    invoke('activate_tab', { activeTabId: id }).catch(console.error);
+                    invoke('activate_tab', { activeTabId: id, focus: false }).catch(console.error);
                 }
             }
         });
@@ -545,6 +672,7 @@ export default function App() {
                 >
                     <span style={{ color: '#606080', fontSize: 13 }}>🔒</span>
                     <input
+                        ref={addressInputRef}
                         data-testid="address-bar"
                         value={activeTab?.addressInput ?? ''}
                         onChange={handleAddressInputChange}

@@ -25,3 +25,7 @@ openspec/
 
 # Cargo 本地配置
 .cargo/config.toml
+
+# 测试产物
+test-results/
+playwright-report/

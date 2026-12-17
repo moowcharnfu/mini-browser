@@ -88,9 +88,20 @@ jobs:
         working-directory: ./
         run: npm install
 
+      - name: Run Type Check and Unit Tests
+        working-directory: ./
+        run: |
+          npm run typecheck
+          npm run test:unit
+
       - name: Build frontend
         working-directory: ./
         run: npm run build
+
+      - name: Run Rust Unit Tests (Ubuntu)
+        if: matrix.platform == 'ubuntu-latest'
+        working-directory: ./src-tauri
+        run: cargo test
 
       # --- 关键修改：构建步骤 ---
       - name: Build Tauri App

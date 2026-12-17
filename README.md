@@ -91,7 +91,7 @@ Mini Browser 使用**双架构方案**，根据平台自适应：
 - 坐标直接使用 viewport 坐标（`getBoundingClientRect()`），无需屏幕坐标转换
 - 内容 div 使用 CSS `margin` + `border` + `border-radius` 实现留白效果
 - 标签切换时 `webview.hide()`/`webview.show()` + 重设位置
-- LRU 淘汰：最多保留 3 个后台 webview，超限销毁最久未使用的
+- LRU 淘汰：最多保留 3 个 webview（含当前活跃标签），超限销毁最久未使用的
 
 ### Linux (Ubuntu/WebKitGTK)：工具栏注入方案
 

@@ -1,6 +1,12 @@
 /** 空白页 URL：新标签页与欢迎页共用 */
 export const BLANK_URL = 'about:blank';
 
+/** 最大标签数量（与 Rust 侧 MAX_TABS 保持一致） */
+export const MAX_TABS = 10;
+
+/** 单个标签保留的最大历史条数 */
+export const MAX_HISTORY = 100;
+
 export interface Tab {
     id: number;
     title: string;
@@ -68,7 +74,8 @@ export function urlsEquivalent(a: string, b: string): boolean {
 
 /**
  * 往历史栈里追加一条记录
- * 与当前条目等价时不重复入栈，返回新的栈与游标
+ * 与当前条目等价时不重复入栈；若命中前一条/后一条则视为后退/前进，
+ * 返回新的游标（修复后退/前进事件先于 UI 乐观更新到达时的竞态）
  */
 export function pushHistory(
     history: string[],
@@ -78,10 +85,27 @@ export function pushHistory(
     if (history[historyIndex] !== undefined && urlsEquivalent(history[historyIndex], url)) {
         return { history, historyIndex };
     }
-    return {
-        history: [...history.slice(0, historyIndex + 1), url],
-        historyIndex: historyIndex + 1,
-    };
+    if (
+        historyIndex > 0
+        && history[historyIndex - 1] !== undefined
+        && urlsEquivalent(history[historyIndex - 1], url)
+    ) {
+        return { history, historyIndex: historyIndex - 1 };
+    }
+    if (
+        historyIndex + 1 < history.length
+        && urlsEquivalent(history[historyIndex + 1], url)
+    ) {
+        return { history, historyIndex: historyIndex + 1 };
+    }
+    const nextHistory = [...history.slice(0, historyIndex + 1), url];
+    let nextIndex = historyIndex + 1;
+    if (nextHistory.length > MAX_HISTORY) {
+        const excess = nextHistory.length - MAX_HISTORY;
+        nextHistory.splice(0, excess);
+        nextIndex -= excess;
+    }
+    return { history: nextHistory, historyIndex: nextIndex };
 }
 
 /** 关闭标签后选中的下一个标签：优先前一个，否则后一个 */
