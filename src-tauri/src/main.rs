@@ -2402,19 +2402,21 @@ mod tests {
     fn popup_rate_total_cap_spills_to_all_hosts() {
         let mut state = PopUpRateState::default();
         let t0 = std::time::Instant::now();
-        // 4 个 host × 5 次 = 20 次总配额刚好用满
-        for host in ["a.com", "b.com", "c.com", "d.com"] {
+        // 总配额用满：MAX_TOTAL / MAX_PER_HOST 个 host，每个打满单桶配额
+        // （30/5 = 6 个 host；host 数随参数联动，参数改了这里自动适应）
+        let hosts_needed = (POPUP_RATE_MAX_TOTAL / POPUP_RATE_MAX_PER_HOST) as usize;
+        let host_names: Vec<String> = (0..hosts_needed).map(|i| format!("host{}.com", i)).collect();
+        for host in &host_names {
             for _ in 0..POPUP_RATE_MAX_PER_HOST {
-                assert!(popup_rate_allow(&mut state, host, t0));
+                assert!(popup_rate_allow(&mut state, host, t0), "host={} should pass", host);
             }
         }
-        // 任意 host 的第 21 次被总配额拒绝
-        assert!(!popup_rate_allow(&mut state, "e.com", t0));
-        // 总配额拒绝后 host 桶计数回退到 0（本次未放行，不得占用 host 配额）：
-        // e.com 的请求先写入 host 桶(1)再被总配额拒绝并回退
-        let e_bucket = state.per_host.get("e.com").copied();
-        assert_eq!(e_bucket, Some((t0, 0)));
-        // 总配额也未被第 21 次占用（回退不适用于总桶，总桶只在放行时递增）
+        // 总配额已满，新 host 的第 31 次被总配额拒绝
+        assert!(!popup_rate_allow(&mut state, "extra.com", t0));
+        // 总配额拒绝后 host 桶计数回退到 0（本次未放行，不得占用 host 配额）
+        let extra_bucket = state.per_host.get("extra.com").copied();
+        assert_eq!(extra_bucket, Some((t0, 0)));
+        // 总桶停在满额（拒绝的那次未递增）
         assert_eq!(state.total, Some((t0, POPUP_RATE_MAX_TOTAL)));
     }
 
