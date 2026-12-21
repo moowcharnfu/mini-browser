@@ -43,7 +43,8 @@ fn redact_url(url: &str) -> String {
 const POPUP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const POPUP_RATE_MAX_PER_HOST: u32 = 5;
 const POPUP_RATE_MAX_TOTAL: u32 = 20;
-static POPUP_RATE_STATE: Mutex<PopUpRateState> = Mutex::new(PopUpRateState::new());
+// HashMap::new 非 const fn，无法用于 static 初始化——用 OnceLock 延迟构造（首次访问时初始化一次）
+static POPUP_RATE_STATE: std::sync::OnceLock<Mutex<PopUpRateState>> = std::sync::OnceLock::new();
 
 #[derive(Default)]
 struct PopUpRateState {
@@ -53,13 +54,9 @@ struct PopUpRateState {
     total: Option<(std::time::Instant, u32)>,
 }
 
-impl PopUpRateState {
-    const fn new() -> Self {
-        Self {
-            per_host: HashMap::new(),
-            total: None,
-        }
-    }
+/// 取频控状态（首次调用时构造）；锁中毒恢复同 lock_pool 约定
+fn popup_rate_state() -> &'static Mutex<PopUpRateState> {
+    POPUP_RATE_STATE.get_or_init(|| Mutex::new(PopUpRateState::default()))
 }
 
 /// 弹窗频控核心判定（独立成纯函数便于单测）：
@@ -103,7 +100,7 @@ fn popup_rate_allow(
         (start, count) if now.duration_since(start) < POPUP_RATE_WINDOW => {
             if count >= POPUP_RATE_MAX_TOTAL {
                 debug_log!("[popup] rate limited (total): {}/{}", count, POPUP_RATE_MAX_TOTAL);
-                if let Some((h_start, h_count)) = state.per_host.get_mut(host) {
+                if let Some((_, h_count)) = state.per_host.get_mut(host) {
                     *h_count = h_count.saturating_sub(1);
                 }
                 false
@@ -126,7 +123,7 @@ fn popup_rate_limit_allow(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
-    let mut guard = POPUP_RATE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = popup_rate_state().lock().unwrap_or_else(|e| e.into_inner());
     popup_rate_allow(&mut guard, &host, std::time::Instant::now())
 }
 use tauri::{
@@ -2360,7 +2357,7 @@ mod tests {
 
     #[test]
     fn popup_rate_per_host_isolated() {
-        let mut state = PopUpRateState::new();
+        let mut state = PopUpRateState::default();
         let t0 = std::time::Instant::now();
         // host A 耗尽自己的配额
         for _ in 0..POPUP_RATE_MAX_PER_HOST {
@@ -2373,7 +2370,7 @@ mod tests {
 
     #[test]
     fn popup_rate_per_host_resets_after_window() {
-        let mut state = PopUpRateState::new();
+        let mut state = PopUpRateState::default();
         let t0 = std::time::Instant::now();
         for _ in 0..POPUP_RATE_MAX_PER_HOST {
             assert!(popup_rate_allow(&mut state, "a.com", t0));
@@ -2385,7 +2382,7 @@ mod tests {
 
     #[test]
     fn popup_rate_total_cap_spills_to_all_hosts() {
-        let mut state = PopUpRateState::new();
+        let mut state = PopUpRateState::default();
         let t0 = std::time::Instant::now();
         // 4 个 host × 5 次 = 20 次总配额刚好用满
         for host in ["a.com", "b.com", "c.com", "d.com"] {
