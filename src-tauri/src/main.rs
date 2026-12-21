@@ -260,7 +260,8 @@ fn search_url(input: &str) -> String {
 
 /// 归一化地址栏输入：判定为 URL 还是搜索词
 /// 统一入口：React 工具栏与 Linux 注入工具栏都走这里，避免两套规则漂移
-/// 协议白名单：只允许 http/https/about:blank，其余（javascript/file/data 等）降级为搜索
+/// 协议白名单：http/https/file/about 原样放行；javascript:/data: 等可执行/内联协议
+/// 降级为搜索（真机会走各自协议流程，但执行代码类协议在无手势约束下有注入风险，保守处理）
 fn normalize_url_input(raw: &str) -> String {
     let input = raw.trim();
     if input.is_empty() {
@@ -277,7 +278,10 @@ fn normalize_url_input(raw: &str) -> String {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
         if valid_scheme {
-            if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            if scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("file")
+            {
                 return input.to_string();
             }
             return search_url(input);
@@ -428,6 +432,8 @@ const CTX_MENU_SCRIPT: &str = r#"(function(){
         }
         if(lu){
             add('打开链接',function(){window.location.replace(lu)});
+            // 新标签打开：走 popup 协议命令（Rust 侧白名单+频控），与 _blank 语义一致
+            add('新标签打开链接',function(){cmd('popup',lu)});
             add('复制链接',function(){try{navigator.clipboard.writeText(lu)}catch(e){}});
             menu.appendChild(document.createElement('hr'));
         }
@@ -435,6 +441,8 @@ const CTX_MENU_SCRIPT: &str = r#"(function(){
         add('前进',forward);
         add('刷新',function(){window.location.reload()});
         add('复制',function(){try{navigator.clipboard.writeText(document.getSelection().toString())}catch(e){}});
+        // 检查元素：Linux 协议模式走 devtools 命令（其余平台 webview 自带右键菜单，此脚本不注入）
+        if(window.__mb_protocol_cmd){add('检查元素',function(){cmd('devtools',window.__mb_active_tab_id||0)})}
         menu.style.left=Math.min(e.clientX,window.innerWidth-160)+'px';
         var contentH = window.__mb_content_height || window.innerHeight;
         menu.style.top=Math.min(e.clientY, contentH - 200)+'px';
@@ -2181,11 +2189,13 @@ mod tests {
 
     #[test]
     fn normalize_rejects_non_http_schemes() {
-        // 仅放行 http/https/about，其余 scheme 一律降级为搜索，避免 javascript/file 等进入导航
+        // javascript:/data: 等可执行/内联协议降级为搜索；file: 原样放行（真机浏览本地文件是合理场景）
         let js = normalize_url_input("javascript://%0aalert(1)");
         assert!(js.starts_with("https://www.google.com/search?q="));
-        let file = normalize_url_input("file:///etc/passwd");
-        assert!(file.starts_with("https://www.google.com/search?q="));
+        assert_eq!(
+            normalize_url_input("file:///etc/passwd"),
+            "file:///etc/passwd"
+        );
         assert_eq!(
             normalize_url_input("HTTP://Example.com/a"),
             "HTTP://Example.com/a"
