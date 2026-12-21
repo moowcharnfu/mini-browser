@@ -119,3 +119,17 @@ export function pickNextActiveTab(tabs: Tab[], closedId: number): Tab | undefine
     }
     return idx > 0 ? tabs[idx - 1] : tabs[idx + 1];
 }
+
+/**
+ * 日志脱敏：截断 URL 查询串与 fragment（常含 token/session），只保留 scheme+host+path
+ * 与 Rust 侧 redact_url 语义一致；仅用于日志展示，不影响导航逻辑
+ */
+export function redactUrl(url: string): string {
+    const end = url.search(/[?#]/) >= 0 ? url.search(/[?#]/) : url.length;
+    const MAX_LEN = 120;
+    let s = url.slice(0, end);
+    if (s.length > MAX_LEN) {
+        s = s.slice(0, MAX_LEN) + '…';
+    }
+    return s;
+}

@@ -10,6 +10,7 @@ import {
     isBlankUrl,
     pickNextActiveTab,
     pushHistory,
+    redactUrl,
 } from './utils/tab';
 
 const appWindow = getCurrentWindow();
@@ -322,6 +323,15 @@ export default function App() {
                     await ensureWebview(id, tab);
                 } catch (err) {
                     console.error('[diag] newTab activate blank failed:', err);
+                    // activate 失败同样回滚：移除标签 + 回退激活 + 恢复计数（与非 blank 路径一致）
+                    setTabs((prev) => {
+                        if (activeTabIdRef.current === id) {
+                            const remaining = prev.filter((t) => t.id !== id);
+                            if (remaining.length > 0) setActiveTabId(remaining[0].id);
+                        }
+                        return prev.filter((t) => t.id !== id);
+                    });
+                    tabCountRef.current = Math.max(1, tabCountRef.current - 1);
                 }
             }
         }
@@ -331,7 +341,7 @@ export default function App() {
     useEffect(() => {
         const unlisten = listen<{ url: string }>('popup://request', (e) => {
             const { url } = e.payload;
-            console.log('[diag] popup://request received url=' + url);
+            console.log('[diag] popup://request received url=' + redactUrl(url));
             newTab(url);
         });
         return () => { unlisten.then((f) => f()).catch(() => {}); };
@@ -504,7 +514,7 @@ export default function App() {
         if (!el) return;
         const rect = el.getBoundingClientRect();
         const tabId = activeTab.id;
-        console.log('[diag] urlEffect: url=' + activeTab.url + ' rect=' + JSON.stringify({ x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) }));
+        console.log('[diag] urlEffect: url=' + redactUrl(activeTab.url) + ' rect=' + JSON.stringify({ x: Math.round(rect.left), y: Math.round(rect.top), w: Math.round(rect.width), h: Math.round(rect.height) }));
         if (isBlankUrl(activeTab.url)) {
             // about:blank 时不隐藏 webview，直接 resize 保持可见
             console.log('[diag] urlEffect: about:blank, keeping webview visible');
