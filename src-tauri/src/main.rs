@@ -42,7 +42,8 @@ fn redact_url(url: &str) -> String {
 /// 另设进程总配额兜底（防止多站点同时刷满 MAX_TABS）
 const POPUP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
 const POPUP_RATE_MAX_PER_HOST: u32 = 5;
-const POPUP_RATE_MAX_TOTAL: u32 = 20;
+/// 总配额 30：覆盖 10 标签 × 3 弹窗/10s 的正常多标签场景，仍远低于 MAX_TABS(10) 刷满所需
+const POPUP_RATE_MAX_TOTAL: u32 = 30;
 // HashMap::new 非 const fn，无法用于 static 初始化——用 OnceLock 延迟构造（首次访问时初始化一次）
 static POPUP_RATE_STATE: std::sync::OnceLock<Mutex<PopUpRateState>> = std::sync::OnceLock::new();
 
@@ -117,12 +118,16 @@ fn popup_rate_allow(
 }
 
 /// 取全局弹窗频控判定（按页面 host 分桶）；锁中毒恢复同 lock_pool 约定
-/// host 提取失败（非标准 URL）按空串单桶处理
+/// URL 解析失败或无 host：直接拒绝——这类 URL 本就不该开标签，
+/// 也不能落入共享空桶（否则恶意页面可用解析失败 URL 绕过单桶约束刷总配额）
 fn popup_rate_limit_allow(url: &str) -> bool {
-    let host = url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
-        .unwrap_or_default();
+    let host = match url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) {
+        Some(h) if !h.is_empty() => h,
+        _ => {
+            debug_log!("[popup] rate check refused: unparseable/no-host url");
+            return false;
+        }
+    };
     let mut guard = popup_rate_state().lock().unwrap_or_else(|e| e.into_inner());
     popup_rate_allow(&mut guard, &host, std::time::Instant::now())
 }
@@ -351,10 +356,12 @@ fn active_tab_url(app: &AppHandle) -> String {
 
 /// 生成协议命令会话 token：CSPRNG 128 位随机数（getrandom 直读系统熵源）
 /// 不用时间戳/PID/栈地址拼凑——那些对能读 /proc 的本地攻击者可预测
-fn generate_command_token() -> String {
+/// 熵源不可用时返回 None（调用方禁用协议命令校验放行→改为全拒），不 panic：
+/// 低资源/受限环境降级为"工具栏命令全部失效"优于应用崩溃
+fn generate_command_token() -> Option<String> {
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes).expect("系统熵源不可用，无法生成命令 token");
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    getrandom::fill(&mut bytes).ok()?;
+    Some(bytes.iter().map(|b| format!("{:02x}", b)).collect())
 }
 
 /// 主 webview 导航：Linux 工具栏方案唯一的页面切换通道
@@ -817,11 +824,16 @@ struct WebViewPool {
     /// 页面加载事件到达时可能已经切换过标签，必须按归属标签记账，否则会写到别的标签上
     pending_nav: Option<(i32, String)>,
     /// Linux 协议命令会话 token（不暴露给页面全局变量，只注入到脚本闭包）
-    command_token: String,
+    /// None = 熵源不可用，协议命令校验恒失败（fail-closed：工具栏命令全部失效但不崩溃）
+    command_token: Option<String>,
 }
 
 impl WebViewPool {
     fn new() -> Self {
+        let token = generate_command_token();
+        if token.is_none() {
+            debug_log!("[popup] CSPRNG unavailable, protocol commands disabled (fail-closed)");
+        }
         WebViewPool {
             webviews: HashMap::with_capacity(MAX_TABS),
             tabs: HashMap::with_capacity(MAX_TABS),
@@ -836,7 +848,7 @@ impl WebViewPool {
             last_page_url: String::new(),
             pending_nav: None,
             app_url_prefixes: Vec::new(),
-            command_token: generate_command_token(),
+            command_token: token,
         }
     }
 
@@ -1045,7 +1057,7 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
         .on_page_load(move |_webview, payload| {
             let loading = matches!(payload.event(), PageLoadEvent::Started);
             let url_str = payload.url().to_string();
-            debug_log!("[on_page_load] tab_id={} event={:?} loading={} url={}", load_tab_id, payload.event(), loading, url_str);
+            debug_log!("[on_page_load] tab_id={} event={:?} loading={} url={}", load_tab_id, payload.event(), loading, redact_url(&url_str));
             let _ = load_handle.emit(
                 "browser://loading",
                 LoadingPayload { tab_id: load_tab_id, loading },
@@ -1113,7 +1125,7 @@ fn activate_tab(active_tab_id: i32, focus: bool, app: AppHandle) -> ActivateResu
         let url = pool_guard.tab_url(active_tab_id).unwrap_or_default();
         drop(pool_guard);
         if !url.is_empty() && url != "about:blank" {
-            debug_log!("[diag] activate_tab: Linux navigating main webview to url={}", url);
+            debug_log!("[diag] activate_tab: Linux navigating main webview to url={}", redact_url(&url));
             navigate_main(&app, &url);
         }
         return ActivateResult {
@@ -1320,7 +1332,7 @@ fn navigate_tab_url(tab_id: i32, url: &str, app: &AppHandle) -> Result<(), Strin
         let g = lock_pool(&pool);
         (g.content_x, g.content_y, g.content_width, g.content_height)
     };
-    debug_log!("[diag] go_back/forward: rebuilding webview for tab_id={} url={}", tab_id, url);
+    debug_log!("[diag] go_back/forward: rebuilding webview for tab_id={} url={}", tab_id, redact_url(&url));
     create_tab(tab_id, url.to_string(), cx, cy, cw, ch, app.clone())
 }
 
@@ -1434,8 +1446,9 @@ fn save_settings_to_disk(app: &AppHandle, settings: &SessionSettings) {
         None => return,
     };
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| {
-        // 先写临时文件再 rename：避免写一半崩溃留下损坏的 JSON
-        let tmp = path.with_extension("json.tmp");
+        // 先写临时文件再 rename：避免写一半崩溃留下损坏的 JSON。
+        // 临时名带 PID：多实例并发写不互踩；残留的 .tmp.<pid> 由下次同名写覆盖，无累积
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
         std::fs::write(&tmp, serde_json::to_string(settings).unwrap_or_default())?;
         std::fs::rename(&tmp, &path)
     }) {
@@ -1588,7 +1601,7 @@ fn inject_toolbar(app: &AppHandle) {
             list,
             g.active_tab_id.unwrap_or(0),
             serde_json::to_string(&g.app_url_prefixes).unwrap_or_default(),
-            g.command_token.clone(),
+            g.command_token.clone().unwrap_or_default(),
         )
     };
     let tabs_json = serde_json::to_string(&tab_list).unwrap_or_default();
@@ -1608,6 +1621,7 @@ fn inject_toolbar(app: &AppHandle) {
 }
 
 /// 组装 Linux 工具栏注入脚本：token 只存在于闭包作用域，不写入 window 全局
+/// command_token 为空串时（熵源不可用降级），注入的命令 URL 无有效 token，Rust 侧校验恒失败
 fn build_toolbar_script(
     tabs_json: &str,
     active_id: i32,
@@ -1709,7 +1723,7 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                 } else {
                     g.set_active(switch_id);
                     let url = g.tab_url(switch_id).unwrap_or_else(|| "about:blank".to_string());
-                    debug_log!("[diag] toolbar: SWITCH tab_id={} url={}", switch_id, url);
+                    debug_log!("[diag] toolbar: SWITCH tab_id={} url={}", switch_id, redact_url(&url));
                     out = Some(url);
                 }
             }
@@ -1821,7 +1835,7 @@ fn open_popup_tab(app: &AppHandle, url: &str) {
         && !target.starts_with("https://")
         && !target.starts_with("about:blank")
     {
-        debug_log!("[popup] refused non-http url={}", target);
+        debug_log!("[popup] refused non-http url={}", redact_url(&target));
         return;
     }
     // 频控：跨域 iframe 的 popup 中继无用户手势约束，限制单页面刷标签
@@ -1868,7 +1882,7 @@ fn main() {
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("toolbar")
                 .on_page_load(move |webview, payload| {
-                    debug_log!("[diag] toolbar: PLUGIN on_page_load event={:?} url={}", payload.event(), payload.url());
+                    debug_log!("[diag] toolbar: PLUGIN on_page_load event={:?} url={}", payload.event(), redact_url(payload.url().as_str()));
                     if !cfg!(target_os = "linux") {
                         return;
                     }
@@ -1894,7 +1908,11 @@ fn main() {
                             let token_ok = {
                                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                                 let expected = lock_pool(&pool).command_token.clone();
-                                parse_command_token(&url).as_deref() == Some(expected.as_str())
+                                // token 为 None（熵源不可用）时校验恒失败：fail-closed
+                                match expected {
+                                    Some(expected) => parse_command_token(&url).as_deref() == Some(expected.as_str()),
+                                    None => false,
+                                }
                             };
                             if token_ok {
                                 // 协议命令：处理完由 Rust 决定跳转目标，页面不再注入工具栏
@@ -1910,7 +1928,7 @@ fn main() {
                     }
                     if is_app_url {
                         if matches!(payload.event(), PageLoadEvent::Finished) {
-                            debug_log!("[diag] toolbar: SKIP (app url) url={}", url);
+                            debug_log!("[diag] toolbar: SKIP (app url) url={}", redact_url(&url));
                         }
                         return;
                     }
@@ -2346,8 +2364,8 @@ mod tests {
 
     #[test]
     fn command_token_is_32_hex_chars_and_unique() {
-        let t1 = generate_command_token();
-        let t2 = generate_command_token();
+        let t1 = generate_command_token().expect("测试环境熵源可用");
+        let t2 = generate_command_token().expect("测试环境熵源可用");
         // 128 位 CSPRNG → 32 个小写 hex 字符
         assert_eq!(t1.len(), 32);
         assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
