@@ -1025,7 +1025,13 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
     let parsed_url = target.parse::<url::Url>().map_err(|e| format!("URL 解析失败: {}", e))?;
 
     let height_script = format!("window.__mb_content_height = {};", height);
-    let init_script = CTX_MENU_SCRIPT.to_owned() + POPUP_SCRIPT + &height_script;
+    // file:// 页面不注入右键/弹窗脚本：本地 HTML 与注入副作用互相干扰，
+    // 且 file 页面的 window.open 天然由 WebView 处理（无应用内弹窗语义）
+    let init_script = if parsed_url.scheme() == "file" {
+        height_script
+    } else {
+        CTX_MENU_SCRIPT.to_owned() + POPUP_SCRIPT + &height_script
+    };
 
     let nav_handle = app.clone();
     let load_handle = app.clone();
@@ -1937,6 +1943,15 @@ fn main() {
                     if is_app_url {
                         if matches!(payload.event(), PageLoadEvent::Finished) {
                             debug_log!("[diag] toolbar: SKIP (app url) url={}", redact_url(&url));
+                        }
+                        return;
+                    }
+                    // file:// 页面跳过工具栏注入：本地 HTML 与注入脚本副作用（全局状态、
+                    // body padding、事件代理）互相干扰，且本地页面无需浏览器 UI 的 URL 命令通道。
+                    // 历史仍按下方流程记录（有 URL 就该有后退/前进）
+                    if url.starts_with("file://") {
+                        if matches!(payload.event(), PageLoadEvent::Finished) {
+                            debug_log!("[diag] toolbar: SKIP (file url) url={}", redact_url(&url));
                         }
                         return;
                     }
