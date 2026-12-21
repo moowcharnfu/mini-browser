@@ -95,7 +95,14 @@ jobs:
         run: |
           BIN=target/debug/mini-browser
           chmod +x "$BIN"
-          xvfb-run -a --server-args="-screen 0 1280x800x24" timeout 30 "$BIN" > smoke.log 2>&1 || true
+          # CI 环境适配（不影响真机行为）：
+          # - WEBKIT_DISABLE_DMABUF_RENDERER=1：xvfb 无 GPU/合成器，WebKitGTK 的 DMABUF
+          #   渲染路径会在 webview 创建时挂起（[setup] 后卡住不出 [setup] done）
+          # - dbus-run-session：GTK 需要 session D-Bus，runner 无桌面会话
+          # - GDK_BACKEND=x11：避免探测到 wayland 相关组件走错后端
+          WEBKIT_DISABLE_DMABUF_RENDERER=1 GDK_BACKEND=x11 \
+            xvfb-run -a --server-args="-screen 0 1280x800x24" \
+            dbus-run-session -- timeout 30 "$BIN" > smoke.log 2>&1 || true
           echo "--- smoke log ---"
           cat smoke.log
           grep -q "\[setup\] done" smoke.log || { echo "::error::Linux 冒烟失败：30s 内未出现 [setup] done"; exit 1; }
