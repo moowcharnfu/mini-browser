@@ -55,14 +55,18 @@ use tauri::{
     WindowEvent,
 };
 
-/// 自定义 User-Agent：在 AppleWebKit 后追加 Safari/Chrome/Firefox 标识以通过浏览器检测
+/// 自定义 User-Agent：对齐各平台真实 WebView 内核的单链路标识
+/// （WKWebView 默认 UA 缺 Version/… Safari/ 后缀，会被站点误判为 Chrome；
+///   WebKitGTK 的 Version/60.x 被部分站点拒绝——见 webkit.org/b/294415）
+/// 版本号采用真机的冻结策略：macOS OS token 冻结 10_15_7；Chrome/Edge 冻结 143 小版本。
+/// WebView2 / WebKitGTK 随发行版滚动，版本过期时站点检测可能再次漂移，需随版本更新。
 fn user_agent() -> &'static str {
     #[cfg(target_os = "macos")]
-    { "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/603.1 Chrome/79.0.0.0 Firefox/72.0" }
+    { "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.5 Safari/605.1.15" }
     #[cfg(target_os = "windows")]
-    { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/603.1 Chrome/79.0.0.0 Firefox/72.0" }
+    { "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0" }
     #[cfg(target_os = "linux")]
-    { "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Safari/603.1 Chrome/79.0.0.0 Firefox/72.0" }
+    { "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/60.5 Safari/605.1.15" }
 }
 
 /// serde_json 生成带引号的 JS 字符串字面量，自动转义 ' \ 等全部字符
@@ -268,15 +272,12 @@ fn active_tab_url(app: &AppHandle) -> String {
         .unwrap_or_else(|| "about:blank".to_string())
 }
 
-/// 生成协议命令会话 token：时间戳 + 进程号 + 栈地址，匿名页面无法预测
+/// 生成协议命令会话 token：CSPRNG 128 位随机数（getrandom 直读系统熵源）
+/// 不用时间戳/PID/栈地址拼凑——那些对能读 /proc 的本地攻击者可预测
 fn generate_command_token() -> String {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = std::process::id();
-    let stack_addr = &nanos as *const u128 as usize;
-    format!("{:x}{:x}{:x}", pid, nanos, stack_addr)
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("系统熵源不可用，无法生成命令 token");
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 /// 主 webview 导航：Linux 工具栏方案唯一的页面切换通道
@@ -1949,8 +1950,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_toolbar_script, is_app_url, is_local_host, js_string_literal, normalize_url_input,
-        popup_rate_allow, POPUP_RATE_MAX, POPUP_RATE_WINDOW,
+        build_toolbar_script, generate_command_token, is_app_url, is_local_host, js_string_literal,
+        normalize_url_input, popup_rate_allow, POPUP_RATE_MAX, POPUP_RATE_WINDOW,
         parse_command, parse_command_token, urls_equivalent, TabState, QUERY_ENCODE_SET,
     };
 
@@ -2194,6 +2195,17 @@ mod tests {
             tab.history,
             vec!["https://start", "https://a", "https://b"]
         );
+    }
+
+    #[test]
+    fn command_token_is_32_hex_chars_and_unique() {
+        let t1 = generate_command_token();
+        let t2 = generate_command_token();
+        // 128 位 CSPRNG → 32 个小写 hex 字符
+        assert_eq!(t1.len(), 32);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // 连续两次生成不重复（碰撞概率 2^-128，可忽略）
+        assert_ne!(t1, t2);
     }
 
     #[test]
