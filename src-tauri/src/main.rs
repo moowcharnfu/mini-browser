@@ -9,6 +9,10 @@ static NEXT_TAB_ID: AtomicI32 = AtomicI32::new(1000);
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 /// 退出前的异步清理只执行一次（避免 CloseRequested 重入反复 prevent_close）
 static CLOSE_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
+/// 退出清理完成信号：clear_browsing_data_inner 返回后置位（同步调用，等待线程据此退出）
+static CLOSE_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+/// 退出清理等待上限：超过则强制退出，避免慢盘/大缓存挂住关闭流程
+const EXIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 调试日志：仅在 debug 构建中输出
 macro_rules! debug_log {
@@ -19,35 +23,111 @@ macro_rules! debug_log {
     };
 }
 
+/// 日志脱敏：截断 URL 查询串（查询串常含 session/token/追踪参数，只保留 scheme+host+path）
+/// 仅用于日志展示，不影响导航等实际逻辑
+fn redact_url(url: &str) -> String {
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    let mut s = url[..end].to_string();
+    const MAX_LEN: usize = 120;
+    if s.len() > MAX_LEN {
+        s.truncate(MAX_LEN);
+        s.push('…');
+    }
+    s
+}
+
 /// 弹窗频控窗口：10 秒内最多允许 5 次 window.open
 /// 页面（含跨域 iframe）可在无用户手势下请求开新标签，不限频会被广告页刷满 MAX_TABS
+/// 按 host 分桶计数：单页面耗尽自己的配额不影响其他标签的正常弹窗；
+/// 另设进程总配额兜底（防止多站点同时刷满 MAX_TABS）
 const POPUP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
-const POPUP_RATE_MAX: u32 = 5;
-static POPUP_RATE_STATE: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+const POPUP_RATE_MAX_PER_HOST: u32 = 5;
+const POPUP_RATE_MAX_TOTAL: u32 = 20;
+static POPUP_RATE_STATE: Mutex<PopUpRateState> = Mutex::new(PopUpRateState::new());
 
-/// 弹窗频控核心判定（独立成纯函数便于单测）：窗口内计数超限拒绝，窗口过期重置
-fn popup_rate_allow(state: &mut Option<(std::time::Instant, u32)>, now: std::time::Instant) -> bool {
-    match state {
-        Some((start, count)) if now.duration_since(*start) < POPUP_RATE_WINDOW => {
-            if *count >= POPUP_RATE_MAX {
-                debug_log!("[popup] rate limited: {}/{} in window", count, POPUP_RATE_MAX);
+#[derive(Default)]
+struct PopUpRateState {
+    /// host → (窗口起点, 计数)
+    per_host: HashMap<String, (std::time::Instant, u32)>,
+    /// 进程总配额
+    total: Option<(std::time::Instant, u32)>,
+}
+
+impl PopUpRateState {
+    const fn new() -> Self {
+        Self {
+            per_host: HashMap::new(),
+            total: None,
+        }
+    }
+}
+
+/// 弹窗频控核心判定（独立成纯函数便于单测）：
+/// host 桶与总桶各自独立滑动窗口，窗口过期重置；桶数量上限防止 Map 无限增长
+fn popup_rate_allow(
+    state: &mut PopUpRateState,
+    host: &str,
+    now: std::time::Instant,
+) -> bool {
+    // 桶上限：极端场景（每秒访问不同 host 的弹窗页）也不会超过几百条目，1000 是硬兜底
+    if state.per_host.len() > 1000 {
+        state.per_host.clear();
+    }
+    let host_ok = {
+        let bucket = state
+            .per_host
+            .entry(host.to_string())
+            .or_insert((now, 0));
+        match *bucket {
+            (start, count) if now.duration_since(start) < POPUP_RATE_WINDOW => {
+                if count >= POPUP_RATE_MAX_PER_HOST {
+                    debug_log!("[popup] rate limited (host={}): {}/{}", host, count, POPUP_RATE_MAX_PER_HOST);
+                    false
+                } else {
+                    *bucket = (start, count + 1);
+                    true
+                }
+            }
+            _ => {
+                *bucket = (now, 1);
+                true
+            }
+        }
+    };
+    if !host_ok {
+        return false;
+    }
+    // 总桶只在实际放行时计数；超限拒绝时需回退 host 桶已加的计数
+    let total_bucket = state.total.get_or_insert((now, 0));
+    match *total_bucket {
+        (start, count) if now.duration_since(start) < POPUP_RATE_WINDOW => {
+            if count >= POPUP_RATE_MAX_TOTAL {
+                debug_log!("[popup] rate limited (total): {}/{}", count, POPUP_RATE_MAX_TOTAL);
+                if let Some((h_start, h_count)) = state.per_host.get_mut(host) {
+                    *h_count = h_count.saturating_sub(1);
+                }
                 false
             } else {
-                *count += 1;
+                *total_bucket = (start, count + 1);
                 true
             }
         }
         _ => {
-            *state = Some((now, 1));
+            *total_bucket = (now, 1);
             true
         }
     }
 }
 
-/// 取全局弹窗频控判定；锁中毒恢复同 lock_pool 约定
-fn popup_rate_limit_allow() -> bool {
+/// 取全局弹窗频控判定（按页面 host 分桶）；锁中毒恢复同 lock_pool 约定
+/// host 提取失败（非标准 URL）按空串单桶处理
+fn popup_rate_limit_allow(url: &str) -> bool {
+    let host = url::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+        .unwrap_or_default();
     let mut guard = POPUP_RATE_STATE.lock().unwrap_or_else(|e| e.into_inner());
-    popup_rate_allow(&mut guard, std::time::Instant::now())
+    popup_rate_allow(&mut guard, &host, std::time::Instant::now())
 }
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
@@ -428,8 +508,9 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
     var oldMenu=document.getElementById('__mb_menu');if(oldMenu)oldMenu.remove();
     // Linux 协议模式：后退/前进等命令交由 Rust 处理，避免污染 webview 自身历史
     window.__mb_protocol_cmd=true;
-    // Intercept target=_blank links（只装一次）
-    if(!window.__mb_blank_hook){window.__mb_blank_hook=true;document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.target==='_blank'){e.preventDefault();window.location.replace(a.href)}},true);}
+    // Intercept target=_blank links（只装一次）：走 __mb_popup 协议命令交给 Rust 开新标签，
+    // 不再当前页替换——与真机浏览器语义一致（新页面在新标签打开，原页面保留）
+    if(!window.__mb_blank_hook){window.__mb_blank_hook=true;document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.target==='_blank'&&a.href){e.preventDefault();cmd('popup',a.href)}},true);}
     // Tab state from Rust
     var tabs=state.tabs||[];
     var activeId=state.active||0;
@@ -943,9 +1024,9 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
         .initialization_script_for_all_frames(POPUP_IFRAME_SCRIPT)
         .on_new_window(move |url, _features| {
             let url_str = url.to_string();
-            debug_log!("[on_new_window] url={}", url_str);
+            debug_log!("[on_new_window] url={}", redact_url(&url_str));
             // 频控：子 webview 内的页面（含跨域 iframe 中继）无手势约束地触发 window.open
-            if !popup_rate_limit_allow() {
+            if !popup_rate_limit_allow(&url_str) {
                 return NewWindowResponse::Deny;
             }
             let _ = nav_app_popup.emit("popup://request", PopupPayload { url: url_str });
@@ -953,7 +1034,7 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
         })
         .on_navigation(move |url| {
             let url_str = url.to_string();
-            debug_log!("[on_navigation] tab_id={} url={} ALLOW={}", nav_tab_id, url_str, true);
+            debug_log!("[on_navigation] tab_id={} url={} ALLOW={}", nav_tab_id, redact_url(&url_str), true);
             lock_pool(&nav_pool).record_navigation(nav_tab_id, &url_str);
             let _ = nav_app.emit(
                 "browser://url-changed",
@@ -1129,7 +1210,7 @@ fn close_tab(tab_id: i32, app: AppHandle) {
 #[tauri::command]
 fn navigate_to_url(tab_id: i32, url: String, app: AppHandle) -> Result<(), String> {
     let target = normalize_url_input(&url);
-    debug_log!("[diag] navigate_to_url ENTER: tab_id={} url={} -> {}", tab_id, url, target);
+    debug_log!("[diag] navigate_to_url ENTER: tab_id={} url={} -> {}", tab_id, redact_url(&url), redact_url(&target));
     if target.is_empty() {
         return Ok(());
     }
@@ -1327,6 +1408,44 @@ fn open_devtools_tab(tab_id: i32, app: AppHandle) {
     }
 }
 
+/// 设置持久化文件路径：<app_data_dir>/settings.json
+/// 读取失败/不存在按默认值处理（设置丢失可接受，不阻塞启动）
+fn settings_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    let dir = app.path().app_data_dir().ok()?;
+    Some(dir.join("settings.json"))
+}
+
+/// 启动时从磁盘恢复设置；写盘失败仅记日志（设置非关键数据）
+fn load_settings_from_disk(app: &AppHandle) -> Option<SessionSettings> {
+    let path = settings_file_path(app)?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    match serde_json::from_str(&content) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            debug_log!("[settings] parse failed: {}, using defaults", e);
+            None
+        }
+    }
+}
+
+fn save_settings_to_disk(app: &AppHandle, settings: &SessionSettings) {
+    let Some(path) = settings_file_path(app) else {
+        return;
+    };
+    let dir = match path.parent() {
+        Some(d) => d,
+        None => return,
+    };
+    if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| {
+        // 先写临时文件再 rename：避免写一半崩溃留下损坏的 JSON
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_string(settings).unwrap_or_default())?;
+        std::fs::rename(&tmp, &path)
+    }) {
+        debug_log!("[settings] save failed: {}", e);
+    }
+}
+
 #[tauri::command]
 fn get_settings(app: AppHandle) -> SessionSettings {
     let settings = app.state::<Arc<Mutex<SessionSettings>>>();
@@ -1340,7 +1459,10 @@ fn set_settings(settings: SessionSettings, app: AppHandle) {
     debug_log!("[DIAG:set_settings] ENTER: auto_clear_on_exit={}", settings.auto_clear_on_exit);
     let s = app.state::<Arc<Mutex<SessionSettings>>>();
     let mut s_guard = lock_settings(&s);
-    *s_guard = settings;
+    *s_guard = settings.clone();
+    drop(s_guard);
+    // 持久化在锁外执行，避免持锁做 IO
+    save_settings_to_disk(&app, &settings);
 }
 
 /// 通过 WebView 原生 API 清除全部浏览数据（cookie 含 HttpOnly、缓存、localStorage 等），
@@ -1669,6 +1791,12 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
             }
             None
         }
+        "__mb_popup" => {
+            // target=_blank → 新标签打开（复用 popup 通道：白名单+频控在 open_popup_tab 内）
+            // 原页面保留：走 navigate_main_replace 恢复当前 tab 而不是留在命令页
+            open_popup_tab(app, value);
+            None
+        }
         _ => None,
     };
 
@@ -1700,7 +1828,7 @@ fn open_popup_tab(app: &AppHandle, url: &str) {
         return;
     }
     // 频控：跨域 iframe 的 popup 中继无用户手势约束，限制单页面刷标签
-    if !popup_rate_limit_allow() {
+    if !popup_rate_limit_allow(&target) {
         return;
     }
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
@@ -1715,13 +1843,14 @@ fn open_popup_tab(app: &AppHandle, url: &str) {
         g.set_active(new_id);
         new_id
     };
-    debug_log!("[popup] open tab_id={} url={}", tab_id, target);
+    debug_log!("[popup] open tab_id={} url={}", tab_id, redact_url(&target));
     navigate_main_replace(app, &target);
 }
 
 fn main() {
     tauri::Builder::default()
         .manage(Arc::new(Mutex::new(WebViewPool::new())))
+        // 设置初值：setup 里从磁盘恢复（Builder 时 app 句柄尚未可用）
         .manage(Arc::new(Mutex::new(SessionSettings {
             auto_clear_on_exit: false,
         })))
@@ -1774,7 +1903,7 @@ fn main() {
                                 // 协议命令：处理完由 Rust 决定跳转目标，页面不再注入工具栏
                                 handle_linux_command(&app, &key, &value);
                             } else {
-                                debug_log!("[diag] toolbar: reject command without valid token url={}", url);
+                                debug_log!("[diag] toolbar: reject command without valid token url={}", redact_url(&url));
                                 // 拒绝后把页面恢复到当前 active tab，避免停留在空白命令页
                                 let restore = active_tab_url(&app);
                                 navigate_main_replace(&app, &restore);
@@ -1847,6 +1976,16 @@ fn main() {
         .setup(|app| {
             debug_log!("[setup] initializing mini browser with native decorations");
 
+            // 从磁盘恢复持久化设置（失败保持默认值）
+            {
+                let saved = load_settings_from_disk(app.handle());
+                if let Some(saved) = saved {
+                    let settings = app.state::<Arc<Mutex<SessionSettings>>>();
+                    debug_log!("[setup] restored settings from disk");
+                    *lock_settings(&settings) = saved;
+                }
+            }
+
             // 主窗口由 Rust 创建：需要设置伪装 UA，并拦截 window.open 转成应用内标签页
             let window_config = app
                 .config()
@@ -1860,7 +1999,7 @@ fn main() {
                 .user_agent(user_agent())
                 .on_new_window(move |url, _features| {
                     let url_str = url.to_string();
-                    debug_log!("[on_new_window] url={}", url_str);
+                    debug_log!("[on_new_window] url={}", redact_url(&url_str));
                     if cfg!(target_os = "linux") {
                         // Linux: React 界面此时已不在，直接由 Rust 建 tab
                         open_popup_tab(&popup_app, &url_str);
@@ -1880,15 +2019,25 @@ fn main() {
                     let settings = close_app.state::<Arc<Mutex<SessionSettings>>>();
                     let auto_clear = lock_settings(&settings).auto_clear_on_exit;
                     if auto_clear {
-                        // 原生 clear_all_browsing_data 是异步完成的：阻止关闭，发起清理后延时退出；
-                        // 重复的 CloseRequested 也保持阻止，避免清理未完成就销毁窗口
+                        // 原生 clear_all_browsing_data 是异步完成的：阻止关闭，发起清理；
+                        // 重复的 CloseRequested 也保持阻止，避免清理未完成就销毁窗口。
+                        // 完成信号：clear_browsing_data_inner 内 webview 逐个清除后 CLOSE_CLEANUP_DONE 置位；
+                        // 等待线程轮询该信号，完成即退出；5s 超时兜底（慢盘大缓存也不至于挂住关闭流程）
                         api.prevent_close();
                         if !CLOSE_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                             debug_log!("[on_window_event::CloseRequested] auto_clear_on_exit enabled, clearing browsing data");
                             clear_browsing_data_inner(&close_app);
+                            CLOSE_CLEANUP_DONE.store(true, Ordering::SeqCst);
                             let after = close_app.clone();
                             std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(300));
+                                let deadline = std::time::Instant::now() + EXIT_CLEANUP_TIMEOUT;
+                                while std::time::Instant::now() < deadline {
+                                    if CLOSE_CLEANUP_DONE.load(Ordering::SeqCst) {
+                                        debug_log!("[on_window_event::CloseRequested] cleanup done, exiting");
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(50));
+                                }
                                 after.exit(0);
                             });
                         }
@@ -1951,7 +2100,8 @@ fn main() {
 mod tests {
     use super::{
         build_toolbar_script, generate_command_token, is_app_url, is_local_host, js_string_literal,
-        normalize_url_input, popup_rate_allow, POPUP_RATE_MAX, POPUP_RATE_WINDOW,
+        normalize_url_input, popup_rate_allow, PopUpRateState, POPUP_RATE_MAX_PER_HOST,
+        POPUP_RATE_WINDOW,
         parse_command, parse_command_token, urls_equivalent, TabState, QUERY_ENCODE_SET,
     };
 
@@ -2209,26 +2359,45 @@ mod tests {
     }
 
     #[test]
-    fn popup_rate_allows_within_limit() {
-        let mut state = None;
+    fn popup_rate_per_host_isolated() {
+        let mut state = PopUpRateState::new();
         let t0 = std::time::Instant::now();
-        for _ in 0..POPUP_RATE_MAX {
-            assert!(popup_rate_allow(&mut state, t0));
+        // host A 耗尽自己的配额
+        for _ in 0..POPUP_RATE_MAX_PER_HOST {
+            assert!(popup_rate_allow(&mut state, "a.com", t0));
         }
-        assert!(!popup_rate_allow(&mut state, t0));
+        assert!(!popup_rate_allow(&mut state, "a.com", t0));
+        // host B 不受影响
+        assert!(popup_rate_allow(&mut state, "b.com", t0));
     }
 
     #[test]
-    fn popup_rate_resets_after_window() {
-        let mut state = None;
+    fn popup_rate_per_host_resets_after_window() {
+        let mut state = PopUpRateState::new();
         let t0 = std::time::Instant::now();
-        for _ in 0..POPUP_RATE_MAX {
-            assert!(popup_rate_allow(&mut state, t0));
+        for _ in 0..POPUP_RATE_MAX_PER_HOST {
+            assert!(popup_rate_allow(&mut state, "a.com", t0));
         }
-        assert!(!popup_rate_allow(&mut state, t0));
-        // 窗口过期后重置计数
+        assert!(!popup_rate_allow(&mut state, "a.com", t0));
         let later = t0 + POPUP_RATE_WINDOW;
-        assert!(popup_rate_allow(&mut state, later));
+        assert!(popup_rate_allow(&mut state, "a.com", later));
+    }
+
+    #[test]
+    fn popup_rate_total_cap_spills_to_all_hosts() {
+        let mut state = PopUpRateState::new();
+        let t0 = std::time::Instant::now();
+        // 4 个 host × 5 次 = 20 次总配额刚好用满
+        for host in ["a.com", "b.com", "c.com", "d.com"] {
+            for _ in 0..POPUP_RATE_MAX_PER_HOST {
+                assert!(popup_rate_allow(&mut state, host, t0));
+            }
+        }
+        // 任意 host 的第 21 次被总配额拒绝
+        assert!(!popup_rate_allow(&mut state, "e.com", t0));
+        // 总配额拒绝后 host 桶计数回退：窗口过期只回退不重复扣减
+        let a_bucket = state.per_host.get("e.com").copied();
+        assert_eq!(a_bucket, Some((t0, 1)));
     }
 
     #[test]

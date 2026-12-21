@@ -84,19 +84,42 @@ export default function App() {
     }, []);
 
     // Listen for loading state
+    // 加载超时兜底：部分站点 Started 后 Finished 不触发（或被页面脚本阻断），
+    // 进度条会永久显示——15s 无结束事件强制复位该标签的 loading
+    const LOADING_TIMEOUT_MS = 15000;
+    const loadingTimeoutsRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
     useEffect(() => {
         const unlisten = listen<{ tab_id: number; loading: boolean }>('browser://loading', (e) => {
             const { tab_id, loading: isLoading } = e.payload;
+            const timeouts = loadingTimeoutsRef.current;
             if (isLoading) {
                 loadingTabsRef.current.add(tab_id);
+                const prev = timeouts.get(tab_id);
+                if (prev) clearTimeout(prev);
+                timeouts.set(
+                    tab_id,
+                    setTimeout(() => {
+                        timeouts.delete(tab_id);
+                        if (loadingTabsRef.current.delete(tab_id) && tab_id === activeTabIdRef.current) {
+                            setLoading(false);
+                        }
+                    }, LOADING_TIMEOUT_MS),
+                );
             } else {
                 loadingTabsRef.current.delete(tab_id);
+                const t = timeouts.get(tab_id);
+                if (t) { clearTimeout(t); timeouts.delete(tab_id); }
             }
             if (tab_id === activeTabIdRef.current) {
                 setLoading(isLoading);
             }
         });
-        return () => { unlisten.then((f) => f()).catch(() => {}); };
+        // 卸载时清理所有未触发的定时器，避免定时器回调操作已卸载组件的状态
+        return () => {
+            unlisten.then((f) => f()).catch(() => {});
+            loadingTimeoutsRef.current.forEach((t) => clearTimeout(t));
+            loadingTimeoutsRef.current.clear();
+        };
     }, []);
 
     // 初始标签：挂载即创建，避免首帧 activeTabId 与标签 id 不一致导致地址栏不可输入
@@ -276,6 +299,16 @@ export default function App() {
             } catch (err) {
                 console.error('[diag] newTab failed:', err);
                 markTabLoading(id, false);
+                // 创建失败：移除已加入的标签并回滚计数，避免配额泄漏（tag 计数与实际标签数漂移）
+                setTabs((prev) => {
+                    // 回退激活标签：失败标签是激活标签时切到剩余标签的第一个（初始标签 id 0 总存在）
+                    if (activeTabIdRef.current === id) {
+                        const remaining = prev.filter((t) => t.id !== id);
+                        if (remaining.length > 0) setActiveTabId(remaining[0].id);
+                    }
+                    return prev.filter((t) => t.id !== id);
+                });
+                tabCountRef.current = Math.max(1, tabCountRef.current - 1);
             }
         } else {
             // about:blank 时不创建 webview（欢迎页和 webview 互斥），但需通知 Rust 切换 active
