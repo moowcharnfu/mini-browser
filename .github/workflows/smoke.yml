@@ -71,6 +71,11 @@ jobs:
           npm run typecheck
           npm run test:unit
 
+      # 先产出 dist/：cargo test 里 tauri::generate_context! 宏在编译期校验
+      # tauri.conf.json 的 frontendDist 路径，干净环境无 dist 会直接 panic
+      - name: Build frontend
+        run: npm run build
+
       - name: Rust unit tests
         working-directory: ./src-tauri
         run: cargo test
