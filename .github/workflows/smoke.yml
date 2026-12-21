@@ -1,0 +1,147 @@
+name: Smoke CI
+
+# 三平台真机冒烟：编译 + 单测 + 启动应用验证真机窗口行为。
+# 本机无法覆盖 Windows / macOS WebView，借助 GitHub Actions runner 的桌面会话模拟。
+# Linux runner 无显示器，用 xvfb 提供虚拟显示。
+#
+# 未覆盖（与真机的已知差异，勿当作真机结论）：
+# - Linux 为 xvfb 虚拟显示，无真实合成器/DPI 变换，坐标/DPI 类问题验证不到
+# - 冒烟只验证启动完成与无 panic，不驱动交互（标签/导航/弹窗需 tauri-driver 后续扩展）
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'src/**'
+      - 'src-tauri/**'
+      - 'tests/**'
+      - '.github/workflows/smoke.yml'
+
+jobs:
+  smoke:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - platform: windows-latest
+            target: x86_64-pc-windows-msvc
+          - platform: macos-latest
+            target: aarch64-apple-darwin
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      # Rust 增量编译缓存：全量编译 3-8 分钟，缓存后大幅提速
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: 'src-tauri'
+
+      - name: Install dependencies (Ubuntu only)
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libappindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            xvfb
+
+      - name: Install frontend dependencies
+        run: npm install
+
+      - name: Type check and unit tests
+        run: |
+          npm run typecheck
+          npm run test:unit
+
+      - name: Rust unit tests
+        working-directory: ./src-tauri
+        run: cargo test
+
+      # debug 构建：冒烟判定依赖 debug_log! 输出（[setup] done），release 构建下不打印；
+      # debug 编译也快于 release。产物路径 target/debug/
+      - name: Build app (no bundle, debug)
+        run: npm run tauri build -- --no-bundle --debug
+
+      # ---------- 冒烟验证：启动应用，验证真机窗口/webview/工具栏注入 ----------
+      # 判定方式：应用启动后日志输出 [setup] done；Linux 注入方案额外依赖兜底线程。
+      # 超时 30s 无完成标志视为失败。进程由步骤内后台启动，超时自行退出。
+      - name: Smoke test (Linux, xvfb)
+        if: matrix.platform == 'ubuntu-latest'
+        working-directory: ./src-tauri
+        shell: bash
+        run: |
+          BIN=target/debug/mini-browser
+          chmod +x "$BIN"
+          xvfb-run -a --server-args="-screen 0 1280x800x24" timeout 30 "$BIN" > smoke.log 2>&1 || true
+          echo "--- smoke log ---"
+          cat smoke.log
+          grep -q "\[setup\] done" smoke.log || { echo "::error::Linux 冒烟失败：30s 内未出现 [setup] done"; exit 1; }
+          # 兜底注入线程随 app 启动，验证未 panic
+          ! grep -q "panicked at" smoke.log || { echo "::error::Linux 冒烟失败：检测到 panic"; exit 1; }
+
+      - name: Smoke test (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        working-directory: ./src-tauri
+        run: |
+          $bin = "target\debug\mini-browser.exe"
+          $p = Start-Process -FilePath $bin -PassThru -RedirectStandardError smoke-err.log -RedirectStandardOutput smoke-out.log
+          $ok = $false
+          try {
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Seconds 1
+              if ($p.HasExited) { break }
+              $log = (Get-Content smoke-out.log -Raw -ErrorAction SilentlyContinue) + (Get-Content smoke-err.log -Raw -ErrorAction SilentlyContinue)
+              if ($log -match "\[setup\] done") { $ok = $true; break }
+            }
+          } finally {
+            if (-not $p.HasExited) { Stop-Process -Id $p.Id -Force }
+          }
+          Get-Content smoke-out.log, smoke-err.log -ErrorAction SilentlyContinue | Select-Object -First 50
+          if (-not $ok) { Write-Output "::error::Windows 冒烟失败：30s 内未出现 [setup] done"; exit 1 }
+
+      - name: Smoke test (macOS)
+        if: matrix.platform == 'macos-latest'
+        shell: bash
+        working-directory: ./src-tauri
+        run: |
+          BIN=target/debug/mini-browser
+          # macOS 上的 GUI 启动验证：runner 有 WindowServer，可直接启动
+          ./"$BIN" > smoke.log 2>&1 &
+          APP_PID=$!
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 1
+            kill -0 $APP_PID 2>/dev/null || break
+            if grep -q "\[setup\] done" smoke.log; then ok=1; break; fi
+          done
+          kill $APP_PID 2>/dev/null || true
+          echo "--- smoke log ---"
+          head -50 smoke.log
+          if [ "$ok" -ne 1 ]; then echo "::error::macOS 冒烟失败：30s 内未出现 [setup] done"; exit 1; fi
+
+      - name: Upload smoke logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-logs-${{ matrix.platform }}
+          path: src-tauri/smoke*.log
+          if-no-files-found: ignore

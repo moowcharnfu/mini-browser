@@ -9,6 +9,46 @@ static NEXT_TAB_ID: AtomicI32 = AtomicI32::new(1000);
 static CREATE_LOCK: Mutex<()> = Mutex::new(());
 /// 退出前的异步清理只执行一次（避免 CloseRequested 重入反复 prevent_close）
 static CLOSE_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
+
+/// 调试日志：仅在 debug 构建中输出
+macro_rules! debug_log {
+    ($($arg:tt)*) => {
+        if cfg!(debug_assertions) {
+            std::eprintln!($($arg)*);
+        }
+    };
+}
+
+/// 弹窗频控窗口：10 秒内最多允许 5 次 window.open
+/// 页面（含跨域 iframe）可在无用户手势下请求开新标签，不限频会被广告页刷满 MAX_TABS
+const POPUP_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+const POPUP_RATE_MAX: u32 = 5;
+static POPUP_RATE_STATE: Mutex<Option<(std::time::Instant, u32)>> = Mutex::new(None);
+
+/// 弹窗频控核心判定（独立成纯函数便于单测）：窗口内计数超限拒绝，窗口过期重置
+fn popup_rate_allow(state: &mut Option<(std::time::Instant, u32)>, now: std::time::Instant) -> bool {
+    match state {
+        Some((start, count)) if now.duration_since(*start) < POPUP_RATE_WINDOW => {
+            if *count >= POPUP_RATE_MAX {
+                debug_log!("[popup] rate limited: {}/{} in window", count, POPUP_RATE_MAX);
+                false
+            } else {
+                *count += 1;
+                true
+            }
+        }
+        _ => {
+            *state = Some((now, 1));
+            true
+        }
+    }
+}
+
+/// 取全局弹窗频控判定；锁中毒恢复同 lock_pool 约定
+fn popup_rate_limit_allow() -> bool {
+    let mut guard = POPUP_RATE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    popup_rate_allow(&mut guard, std::time::Instant::now())
+}
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent, WebviewBuilder},
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder,
@@ -28,15 +68,6 @@ fn user_agent() -> &'static str {
 /// serde_json 生成带引号的 JS 字符串字面量，自动转义 ' \ 等全部字符
 fn js_string_literal(s: &str) -> String {
     serde_json::to_string(s).expect("String 序列化不会失败")
-}
-
-/// 调试日志：仅在 debug 构建中输出
-macro_rules! debug_log {
-    ($($arg:tt)*) => {
-        if cfg!(debug_assertions) {
-            std::eprintln!($($arg)*);
-        }
-    };
 }
 
 /// 取池锁：线程 panic 导致锁中毒时恢复数据，避免整个应用被毒锁拖垮
@@ -343,6 +374,9 @@ const POPUP_SCRIPT: &str = r#"(function(){
         return ow.apply(this,arguments);
     };
     window.addEventListener('message',function(e){
+        // 来源校验：只接受本页面直接子 frame 的中继（POPUP_IFRAME_SCRIPT 只装在直接子 frame），
+        // 深层嵌套 frame 的 postMessage 不经 parent 链转发，天然到不了这里
+        if(!e.source||e.source.parent!==window)return;
         var d=e.data||{};
         if(d.type==='__mb_popup'&&d.url){
             var w=window.open;
@@ -909,6 +943,10 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
         .on_new_window(move |url, _features| {
             let url_str = url.to_string();
             debug_log!("[on_new_window] url={}", url_str);
+            // 频控：子 webview 内的页面（含跨域 iframe 中继）无手势约束地触发 window.open
+            if !popup_rate_limit_allow() {
+                return NewWindowResponse::Deny;
+            }
             let _ = nav_app_popup.emit("popup://request", PopupPayload { url: url_str });
             NewWindowResponse::Deny
         })
@@ -1650,6 +1688,20 @@ fn open_popup_tab(app: &AppHandle, url: &str) {
     if target.is_empty() {
         return;
     }
+    // 协议白名单：normalize_url_input 已把非 http(s)/about 输入降级为搜索词，
+    // 这里拦的是搜索降级（弹窗不经过地址栏，搜索无意义且可被滥用刷标签）与
+    // about: 非 blank 输入（JavaScript-URL 场景）
+    if !target.starts_with("http://")
+        && !target.starts_with("https://")
+        && !target.starts_with("about:blank")
+    {
+        debug_log!("[popup] refused non-http url={}", target);
+        return;
+    }
+    // 频控：跨域 iframe 的 popup 中继无用户手势约束，限制单页面刷标签
+    if !popup_rate_limit_allow() {
+        return;
+    }
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
     let tab_id = {
         let mut g = lock_pool(&pool);
@@ -1898,6 +1950,7 @@ fn main() {
 mod tests {
     use super::{
         build_toolbar_script, is_app_url, is_local_host, js_string_literal, normalize_url_input,
+        popup_rate_allow, POPUP_RATE_MAX, POPUP_RATE_WINDOW,
         parse_command, parse_command_token, urls_equivalent, TabState, QUERY_ENCODE_SET,
     };
 
@@ -2141,6 +2194,29 @@ mod tests {
             tab.history,
             vec!["https://start", "https://a", "https://b"]
         );
+    }
+
+    #[test]
+    fn popup_rate_allows_within_limit() {
+        let mut state = None;
+        let t0 = std::time::Instant::now();
+        for _ in 0..POPUP_RATE_MAX {
+            assert!(popup_rate_allow(&mut state, t0));
+        }
+        assert!(!popup_rate_allow(&mut state, t0));
+    }
+
+    #[test]
+    fn popup_rate_resets_after_window() {
+        let mut state = None;
+        let t0 = std::time::Instant::now();
+        for _ in 0..POPUP_RATE_MAX {
+            assert!(popup_rate_allow(&mut state, t0));
+        }
+        assert!(!popup_rate_allow(&mut state, t0));
+        // 窗口过期后重置计数
+        let later = t0 + POPUP_RATE_WINDOW;
+        assert!(popup_rate_allow(&mut state, later));
     }
 
     #[test]

@@ -20,6 +20,11 @@ mini-browser/
 # OpenSpec
 openspec/
 
+# 本地助手 / 会话记录
+AGENTS.md
+CLAUDE.md
+chat/
+
 # Claude Code
 .claude/
 
