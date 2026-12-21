@@ -2392,9 +2392,12 @@ mod tests {
         }
         // 任意 host 的第 21 次被总配额拒绝
         assert!(!popup_rate_allow(&mut state, "e.com", t0));
-        // 总配额拒绝后 host 桶计数回退：窗口过期只回退不重复扣减
-        let a_bucket = state.per_host.get("e.com").copied();
-        assert_eq!(a_bucket, Some((t0, 1)));
+        // 总配额拒绝后 host 桶计数回退到 0（本次未放行，不得占用 host 配额）：
+        // e.com 的请求先写入 host 桶(1)再被总配额拒绝并回退
+        let e_bucket = state.per_host.get("e.com").copied();
+        assert_eq!(e_bucket, Some((t0, 0)));
+        // 总配额也未被第 21 次占用（回退不适用于总桶，总桶只在放行时递增）
+        assert_eq!(state.total, Some((t0, POPUP_RATE_MAX_TOTAL)));
     }
 
     #[test]
