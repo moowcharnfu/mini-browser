@@ -2098,7 +2098,7 @@ mod tests {
     use super::{
         build_toolbar_script, generate_command_token, is_app_url, is_local_host, js_string_literal,
         normalize_url_input, popup_rate_allow, PopUpRateState, POPUP_RATE_MAX_PER_HOST,
-        POPUP_RATE_WINDOW,
+        POPUP_RATE_MAX_TOTAL, POPUP_RATE_WINDOW,
         parse_command, parse_command_token, urls_equivalent, TabState, QUERY_ENCODE_SET,
     };
 
