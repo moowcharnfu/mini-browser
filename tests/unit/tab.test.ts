@@ -4,6 +4,7 @@ import {
     defaultTab,
     deriveTabTitle,
     isBlankUrl,
+    isPopupUrlAllowed,
     nextTabId,
     pickNextActiveTab,
     pushHistory,
@@ -115,6 +116,23 @@ describe('标签页工具', () => {
 
         it('只剩一个标签时不返回', () => {
             expect(pickNextActiveTab([tab(1)], 1)).toBeUndefined();
+        });
+    });
+
+    describe('isPopupUrlAllowed（弹窗白名单）', () => {
+        it('放行 http / https / about:blank（含大小写 scheme）', () => {
+            expect(isPopupUrlAllowed('https://example.com/a?x=1')).toBe(true);
+            expect(isPopupUrlAllowed('HTTP://example.com')).toBe(true);
+            expect(isPopupUrlAllowed('about:blank')).toBe(true);
+        });
+
+        it('拒绝 file://、javascript:、data:、about:config 与无 scheme 输入', () => {
+            expect(isPopupUrlAllowed('file:///etc/passwd')).toBe(false);
+            expect(isPopupUrlAllowed('FILE:///etc/passwd')).toBe(false);
+            expect(isPopupUrlAllowed('javascript:alert(1)')).toBe(false);
+            expect(isPopupUrlAllowed('data:text/html,<h1>x</h1>')).toBe(false);
+            expect(isPopupUrlAllowed('about:config')).toBe(false);
+            expect(isPopupUrlAllowed('example.com')).toBe(false);
         });
     });
 });

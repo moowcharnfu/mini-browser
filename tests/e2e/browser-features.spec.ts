@@ -9,7 +9,7 @@ async function callsOf(page: import('@playwright/test').Page, cmd: string) {
 
 test.describe('浏览器核心功能', () => {
     test.beforeEach(async ({ page }) => {
-        await page.goto('/');
+        await page.goto('/', { waitUntil: 'domcontentloaded' });
         await expect(page.locator('[data-testid="address-bar"]')).toBeVisible();
     });
 

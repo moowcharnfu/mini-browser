@@ -47,7 +47,7 @@ npm run tauri build
 ### 仅编译 Rust 二进制
 
 ```bash
-cargo build --release
+cargo build --release --manifest-path src-tauri/Cargo.toml
 ```
 
 产物：`src-tauri/target/release/mini-browser`
@@ -57,8 +57,18 @@ cargo build --release
 ```bash
 npm run test:unit      # 单元测试（Vitest）
 npm run test:e2e       # E2E 测试（Playwright）
-npm run test           # 全部测试
+npm run test:performance # 启动性能测试（Playwright，独立配置）
+npm run test          # 单元测试 + E2E（注意：不含性能测试）
 ```
+
+Rust 侧单元测试（`src-tauri/src/main.rs` 底部 `#[cfg(test)]`）：
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml
+```
+
+> `cargo test` 需要先有 `dist/`：`tauri::generate_context!` 在编译期校验 `frontendDist` 路径，
+> 干净环境未执行 `npm run build` 会直接 panic。
 
 ## 构建产物
 
@@ -81,7 +91,21 @@ npm run test           # 全部测试
 
 ## 架构
 
-Mini Browser 使用**双架构方案**，根据平台自适应：
+Mini Browser 按平台分两条**页面渲染路径**（外加三平台共同的 Rust 主窗口创建流程）：
+
+- **macOS / Windows**：React 工具栏常驻主 WebView + 每个标签一个嵌入子 WebView
+- **Linux**：唯一主 WebView 直接加载页面 + 注入式工具栏（React 首次导航后不再存在）
+
+三条执行路径如下：
+
+### 三平台共同：主窗口由 Rust 创建
+
+`tauri.conf.json` 的窗口配置为 `create: false`，`setup()` 里用 `WebviewWindowBuilder::from_config()`
+创建主窗口（**不区分平台**，macOS / Windows / Linux 同一条路径）。原因：
+
+- 必须设置伪装 User-Agent（`user_agent()` 按平台返回真实内核标识，修正 WKWebView/WebKitGTK 的 UA 误判）
+- 必须拦截 `on_new_window`，把 `window.open` 转成应用内新标签：Linux 直接由 Rust 建标签页，
+  macOS / Windows 通过 `popup://request` 事件交给 React 建标签（子 webview 语义下需要前端参与）
 
 ### macOS / Windows：嵌入 WebView 方案
 
@@ -91,25 +115,89 @@ Mini Browser 使用**双架构方案**，根据平台自适应：
 - 坐标直接使用 viewport 坐标（`getBoundingClientRect()`），无需屏幕坐标转换
 - 内容 div 使用 CSS `margin` + `border` + `border-radius` 实现留白效果
 - 标签切换时 `webview.hide()`/`webview.show()` + 重设位置
-- LRU 淘汰：最多保留 3 个 webview（含当前活跃标签），超限销毁最久未使用的
+- LRU 淘汰：最多保留 3 个 webview（含当前活跃标签），超限销毁最久未使用的（销毁前先显式 `close_devtools()`）
 
 ### Linux (Ubuntu/WebKitGTK)：工具栏注入方案
 
 Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` 在外部页面不可用，使用完全不同的架构：
 
-- **主窗口由 Rust 创建**（`tauri.conf.json` 中 `create:false`）：设置伪装 User-Agent，并通过
-  `on_new_window` 把 `window.open` 转成应用内新标签页
 - **不创建子 webview**，只有一个主 webview 直接显示页面；React 界面在首次导航后即被页面替换
 - 工具栏通过 `tauri::plugin::Builder::on_page_load` 注入，并有 **2 秒周期的兜底重注入线程**
-  （部分站点 load 事件不触发 Finished；页面自行清空 body 时也能自愈）
+  （部分站点 load 事件不触发 Finished；页面自行清空 body 时也能自愈）。注入入口统一为
+  `inject_toolbar(app, page_url)`，URL 由调用点显式传入，scheme 分级也在此判定
 - 所有 tab 操作通过 URL 参数传递（不用 IPC）：
-  `about:blank?__mb_nav/__mb_back/__mb_forward/__mb_switch/__mb_close/__mb_new/__mb_devtools/__mb_clear_cache/__mb_autoclear`
+  `__mb_nav/__mb_back/__mb_forward/__mb_switch/__mb_close/__mb_new/__mb_devtools/__mb_clear_cache/__mb_autoclear/__mb_popup`
+  （均需附带会话 token `__mb_t`，见「安全机制」）
 - 历史由 Rust 侧按标签维护（`TabState`：`history` 栈 + 游标），不依赖 webview 全局历史——
   避免协议跳转残留导致后退死循环、以及多标签共用一个 webview 时的历史串台
 - 导航归属用 `pending_nav` 绑定：页面加载事件到达时可能已切换标签，按归属标签记账
-- 状态每次注入时写入 `window.__MB_STATE__`，脚本按签名比对决定是否重建（不打断用户输入）
+- 状态每次注入时作为闭包局部参数 `__mb_toolbar_state` 传给工具栏脚本（**不写入 window**，标签 URL 已去掉 query/fragment），脚本按签名比对决定是否重建
 - Tab ID 使用 Rust 原子计数器（起始 1000，避免与 React IPC ID 冲突）
 - 应用自身页面（dev server / 自定义协议）按精确 URL 前缀识别，避免把 `localhost:PORT` 本地站点误判
+  （若误判，该页面将不注入工具栏、不记历史、兜底线程也跳过 → 整页不可用）
+
+## 安全机制
+
+- **协议命令 token + 一次性 nonce（防重放）**：Linux 的 tab 操作走 `about:blank?__mb_xxx=…`，外部页面若能自行导航到该 URL
+  即可伪造命令。因此每条命令必须携带会话 token（`__mb_t`，CSPRNG 128 位随机值，常量时间比较）与
+  **一次性 nonce**（`__mb_n`，每次注入下发一批闭包内池，Rust 端 `consume_command_nonce` 原子消费）：
+  即使页面拿到完整命令 URL 重放第二次也会被拒绝。token/nonce/state 均不写入 `window` 全局。
+  校验失败 → 拒绝命令并把页面还回当前标签。熵源不可用时 token 为 `None`，校验**恒失败**（fail-closed）。
+- **合成事件防护（Linux 注入 UI）**：token 只防「URL 伪造」，不防页面脚本驱动工具栏 DOM。
+  因此注入工具栏与右键菜单的命令回调统一校验 `e.isTrusted`（拒绝 `element.click()` /
+  `dispatchEvent` 合成事件），只用 `addEventListener` 绑定（不把命令闭包暴露为 `.onclick` 属性），
+  子 frame 弹窗中继与 `_blank` 链接拦截同样只处理 `isTrusted` 点击。
+  **残余风险（未闭环）**：工具栏仍在远程页面 JS realm 的 DOM 内——页面脚本仍可读取工具栏 DOM（地址栏输入内容）、
+  覆盖透明元素诱导真实用户点击（clickjacking，`isTrusted=true`）、或伪造工具栏外观钓鱼。彻底隔离需把工具栏
+  移出远程页面 DOM（原生独立窗口/原生菜单栏），属于后续结构性变更。
+- **自定义命令 ACL 与最小 capabilities**：`build.rs` 用 `AppManifest::commands` 为 12 个自定义命令生成
+  `allow-<cmd>` 权限，`capabilities/default.json` 只显式列出前端实际用到的最小权限（监听/取消监听事件、
+  `is-minimized`、12 个 `allow-<cmd>`），不授予 `core:event:allow-emit`（页面无法伪造 Rust 事件）、
+  不授予任何 `core:webview:*` / `core:window:*` 多余权限；ACL 开启后远程 origin 调用未授权自定义命令会被 Rust 拒绝。
+- **生产环境剥离测试垫片**：`src/main.tsx` 仅在 `!import.meta.env.PROD` 时动态导入 `browserShim`，
+  生产 bundle 不包含 `@tauri-apps/api/mocks` 和 `__mbCalls`/`__mbEmit`（CI 已加自动断言）。
+- **注入脚本按 origin 分级**：`file://` 本地页面不注入「应用身份脚本」（右键菜单 / 弹窗拦截 /
+  子 frame popup 中继），避免本地 HTML 与注入副作用互相干扰、以及把应用身份暴露给本地文档。
+  判定入口只有一个 `app_scripts_allowed_for(url)`，新增注入路径必须调用它，不要在调用点自行判断。
+  mac/win 初始化脚本只在创建时执行一次，后续页内跨 scheme 导航（如 http→file）由 `on_page_load` Finished
+  按当前真实 URL 动态装卸右键菜单，防止 file:// 分级被后续导航绕过；`on_navigation` 统一走
+  `is_navigation_url_allowed`（放行 http/https/file/about:blank，拦截 about:config/javascript:/data: 等）。
+  Linux 的工具栏本体**不在豁免范围**——它是首次导航后唯一可用的 UI，整体跳过等于本地页面失去地址栏。
+  历史记账与豁免无关：`file://` 页面照常记录后退/前进。
+  启动期开关（非运行期回滚）：启动前设环境变量 `MINI_BROWSER_FILE_APP_SCRIPTS=1` 恢复 `file://` 注入
+  （`OnceLock` 进程内只读一次，运行期改环境变量不生效）。
+- **弹窗白名单与频控**：弹窗（`window.open` / `target=_blank` / 右键新标签打开）只放行
+  `http` / `https` / `about:blank`——**先按原始输入 scheme 校验，再做归一化**，
+  避免 `javascript:` 被降级成 Google 搜索 URL 后因 `https://` 前缀放行。
+  Linux 在 `popup_target_allowed()` 拦截；macOS/Windows 经 `popup://request` 到前端 `isPopupUrlAllowed()` 拦截。
+  频控按 host 分桶：10 秒窗口内单 host 最多 5 次，进程总配额 30 次兜底；无法解析出 host 的 URL 直接拒绝。
+- **地址栏协议白名单**：只有 `http` / `https` / `file` 与精确 `about:blank`（不带 query 命令串）原样放行，其余 `about:*` 同样降级搜索；裸输入支持 `[IPv6]:端口` 与 `域名:端口`，含 `@` userinfo 或非法端口（非 1..65535）降级搜索。
+  `javascript:` / `data:` 等可执行协议降级为搜索词（无手势约束下执行内联脚本有注入风险）。
+  内网判定要求恰好 4 段纯数字 IPv4，防止 `127.0.0.1.evil.com` 被误判为内网而走 http。
+- **页面内弹窗桥（mac/win）**：跨域 iframe 的 `target=_blank` 真实用户点击经 `postMessage` 中继到主 frame；
+  主 frame 校验 `e.source` 为本窗口直接子 frame、`e.origin` 非 `null`/opaque、每次点击一次性 `nonce`（Set 去重，上限 256）、
+  URL 只放行 `http:`/`https:`，最后调**原生** `window.open` 由 Rust 频控与弹窗 token 把关。iframe 内的 `window.open`
+  不做 JS 包装重写，保留 WebKit/WebView2 原生用户手势弹窗拦截。
+- **应用页面 CSP**：`tauri.conf.json` 的 CSP 只作用于应用自身 UI 页面（内容页在各平台 WebView 中
+  独立导航渲染，不继承此 CSP）。已收紧为：`script-src` 不含 `unsafe-inline`（脚本全部来自打包产物，
+  Tauri 注入脚本由框架自动带 nonce/hash），**不含 `blob:`**（防 Blob 脚本加载链）；`connect-src` / `frame-src` /
+  `img-src` / `style-src` 去掉了 `blob:`，只保留 `'self'`、IPC 与必要 `data:`。`style-src` 保留 `'unsafe-inline'`
+  （React 内联 `style` 属性依赖，无脚本执行能力）。
+- **Tauri feature 说明**：`Cargo.toml` 启用 `tauri` 的 `unstable` 与 `devtools` 是有意的：`Window::add_child`
+  在 tauri 2.11 由 `unstable` 门控（去掉 mac/win 子 webview 嵌入无法编译），`open_devtools`/`close_devtools`
+  由 `devtools` 门控（去掉 release 下工具栏「开发者工具」按钮失效）。
+- **日志脱敏**：URL 进入日志前统一 `redact_url()`（截断 query/fragment、UTF-8 字符边界处限长 120 字节），
+  不打印完整 `tabs_json` 与命令 `value`；前端对应 `redactUrl()`。调试日志由 `debug_log!` 宏限定为 debug 构建才输出。
+- **设置持久化**：`auto_clear_on_exit` 存于 `<app_data_dir>/settings.json`，`setup()` 启动时恢复，
+  写失败不影响运行（下次启动回落默认值）。临时文件 `settings.json.tmp.<pid>` 写入失败立即清理，
+  历史崩溃残留的 `.tmp.*` 在启动读取设置时清理。
+- **退出清理**：开启「退出时清除数据」后，`CloseRequested` 会 `prevent_close()`，清理与超时等待分线程执行
+  （不阻塞窗口事件循环）。**Linux** 直接调用原生 `WebsiteDataManager::clear` 并等待其真实完成回调返回后
+  才置位退出信号（删除已落盘），另保留 5 秒超时兜底（超时强制退出则不受落盘保证）。
+  工作线程等待原生回调使用 `recv_timeout(4s)`（超时释放互斥标记不永久占用），手动清理与退出清理通过
+  `BROWSING_DATA_CLEARING` 互斥标记串行执行（RAII 保证复位）。
+  **macOS / Windows** 的 tauri/wry 接口未暴露完成回调，信号仍在 `clear_all_browsing_data()` 调用返回后置位，
+  存在原生异步落盘的残余窗口（未闭环项，需平台专属原生回调才能完全闭合）。
 
 技术栈：React + TypeScript + Vite（前端），Tauri v2 + Rust（后端），系统原生 WebView（WebKit / WebView2 / WebKitGTK）
 
@@ -126,4 +214,6 @@ python3 generate_icons.py
 
 - **构建很慢** — Rust 全量编译需要 3-8 分钟。开发时用 `npm run tauri dev`（增量编译更快）。修改 `tauri.conf.json` 会触发全量重编。
 - **某些网站打不开** — 网站设置了 X-Frame-Options 拒绝 iframe 嵌入，但系统原生 WebView 可通过正常导航绕过（非 iframe 方式）。
-- **内容显示位置不对** — 检查窗口是否被移动过。嵌入 webview 使用 viewport 坐标，主窗口移动后 `resize_content_area` 会自动跟随。
+- **内容显示位置不对** — 嵌入 webview 的坐标是**窗口相对**坐标，主窗口移动时子 webview 随之移动，无需重新同步；
+  只有窗口尺寸/布局变化才需要重设，此时 `ResizeObserver` 与 `onResized` 会调用 `resize_content_area` 自动跟随。
+  若仍偏位，检查 DevTools/设置面板等改变布局的高度是否触发过重算。

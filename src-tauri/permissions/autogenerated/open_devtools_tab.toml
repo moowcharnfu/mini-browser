@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-devtools-tab"
+description = "Enables the open_devtools_tab command without any pre-configured scope."
+commands.allow = ["open_devtools_tab"]
+
+[[permission]]
+identifier = "deny-open-devtools-tab"
+description = "Denies the open_devtools_tab command without any pre-configured scope."
+commands.deny = ["open_devtools_tab"]

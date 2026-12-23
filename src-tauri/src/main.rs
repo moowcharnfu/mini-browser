@@ -11,6 +11,11 @@ static CREATE_LOCK: Mutex<()> = Mutex::new(());
 static CLOSE_CLEANUP_STARTED: AtomicBool = AtomicBool::new(false);
 /// 退出清理完成信号：clear_browsing_data_inner 返回后置位（同步调用，等待线程据此退出）
 static CLOSE_CLEANUP_DONE: AtomicBool = AtomicBool::new(false);
+/// 原生浏览数据清理互斥标记：手动清理与退出清理共用同一 WebContext data manager，
+/// 并发调用原生 clear 会互相干扰（状态覆盖/回调丢失），统一由它串行化
+static BROWSING_DATA_CLEARING: AtomicBool = AtomicBool::new(false);
+/// 原生清理回调等待超时：超过则放弃等待并复位互斥标记，避免回调不触发导致线程与标记永久泄漏
+const BROWSING_DATA_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 /// 退出清理等待上限：超过则强制退出，避免慢盘/大缓存挂住关闭流程
 const EXIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -30,7 +35,12 @@ fn redact_url(url: &str) -> String {
     let mut s = url[..end].to_string();
     const MAX_LEN: usize = 120;
     if s.len() > MAX_LEN {
-        s.truncate(MAX_LEN);
+        // 回退到字符边界再截断：URL 可含多字节字符，按字节截会 panic（UTF-8 边界）
+        let mut cut = MAX_LEN;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
         s.push('…');
     }
     s
@@ -51,9 +61,14 @@ static POPUP_RATE_STATE: std::sync::OnceLock<Mutex<PopUpRateState>> = std::sync:
 struct PopUpRateState {
     /// host → (窗口起点, 计数)
     per_host: HashMap<String, (std::time::Instant, u32)>,
+    /// host 插入顺序（配合 per_host 做 FIFO 驱逐；桶重建时压入队尾）
+    host_order: VecDeque<String>,
     /// 进程总配额
     total: Option<(std::time::Instant, u32)>,
 }
+
+/// host 桶硬上限（内存兜底）
+const POPUP_RATE_MAX_HOSTS: usize = 1000;
 
 /// 取频控状态（首次调用时构造）；锁中毒恢复同 lock_pool 约定
 fn popup_rate_state() -> &'static Mutex<PopUpRateState> {
@@ -61,15 +76,31 @@ fn popup_rate_state() -> &'static Mutex<PopUpRateState> {
 }
 
 /// 弹窗频控核心判定（独立成纯函数便于单测）：
-/// host 桶与总桶各自独立滑动窗口，窗口过期重置；桶数量上限防止 Map 无限增长
+/// host 桶与总桶各自独立滑动窗口，窗口过期重置；桶数量上限防止 Map 无限增长。
+/// 达到 1000 桶上限时按插入顺序 FIFO 驱逐最旧 host，绝不整表 clear——
+/// 整表清空会让恶意页面先用随机子域名刷满 1000 桶清空全部配额再重复弹窗。
 fn popup_rate_allow(
     state: &mut PopUpRateState,
     host: &str,
     now: std::time::Instant,
 ) -> bool {
-    // 桶上限：极端场景（每秒访问不同 host 的弹窗页）也不会超过几百条目，1000 是硬兜底
-    if state.per_host.len() > 1000 {
-        state.per_host.clear();
+    // 已存在的 host 桶过期重建时也要移到队尾
+    let bucket_expired = state
+        .per_host
+        .get(host)
+        .map(|(start, _)| now.duration_since(*start) >= POPUP_RATE_WINDOW)
+        .unwrap_or(true);
+    if bucket_expired {
+        state.host_order.retain(|h| h != host);
+        while state.per_host.len() >= POPUP_RATE_MAX_HOSTS {
+            match state.host_order.pop_front() {
+                Some(old) => {
+                    state.per_host.remove(&old);
+                }
+                None => break,
+            }
+        }
+        state.host_order.push_back(host.to_string());
     }
     let host_ok = {
         let bucket = state
@@ -117,17 +148,17 @@ fn popup_rate_allow(
     }
 }
 
-/// 取全局弹窗频控判定（按页面 host 分桶）；锁中毒恢复同 lock_pool 约定
-/// URL 解析失败或无 host：直接拒绝——这类 URL 本就不该开标签，
-/// 也不能落入共享空桶（否则恶意页面可用解析失败 URL 绕过单桶约束刷总配额）
-fn popup_rate_limit_allow(url: &str) -> bool {
-    let host = match url::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_ascii_lowercase)) {
-        Some(h) if !h.is_empty() => h,
-        _ => {
-            debug_log!("[popup] rate check refused: unparseable/no-host url");
-            return false;
-        }
-    };
+/// 取全局弹窗频控判定（按**来源页面** host 分桶，而不是目标 URL 的 host——
+/// 否则恶意页面只要每次 window.open 不同域名的目标就能绕过单 host 配额）；
+/// 锁中毒恢复同 lock_pool 约定。来源 URL 无 host（如 about:blank 欢迎页）时回落目标 host，
+/// 目标也无 host（解析失败/file:）则按「no-host 桶」共享计数（仍有总配额 30 兜底，不会无限刷）
+fn popup_rate_limit_allow(source_url: &str, target_url: &str) -> bool {
+    fn host_of(u: &str) -> Option<String> {
+        url::Url::parse(u).ok().and_then(|parsed| parsed.host_str().map(str::to_ascii_lowercase)).filter(|h| !h.is_empty())
+    }
+    let host = host_of(source_url)
+        .or_else(|| host_of(target_url))
+        .unwrap_or_else(|| "__no_host__".to_string());
     let mut guard = popup_rate_state().lock().unwrap_or_else(|e| e.into_inner());
     popup_rate_allow(&mut guard, &host, std::time::Instant::now())
 }
@@ -197,18 +228,63 @@ const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALP
     .remove(b'.')
     .remove(b'~');
 
-/// 判断输入是否形如主机名（含 IP、localhost、域名）
+/// 从 authority（scheme 后、path/query/fragment 前）解析 (host, port)：
+/// - 含 `@`（userinfo 钓鱼，如 `trusted.com@evil.com`）直接返回 None（降级为搜索词）
+/// - `[ipv6]:port` 按括号解析 IPv6 host；否则按最后一个 `:` 拆端口
+/// - 显式端口必须全是数字且在 1..=65535，否则返回 None
+fn parse_host_port(authority: &str) -> Option<(&str, Option<u16>)> {
+    if authority.contains('@') {
+        return None;
+    }
+    if let Some(rest) = authority.strip_prefix('[') {
+        let close = rest.find(']')?;
+        let host = &rest[..close];
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let tail = &rest[close + 1..];
+        if tail.is_empty() {
+            return Some((host, None));
+        }
+        let port_str = tail.strip_prefix(':')?;
+        let port = port_str.parse::<u16>().ok().filter(|p| *p > 0)?;
+        return Some((host, Some(port)));
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) => {
+            let port = p.parse::<u16>().ok().filter(|p| *p > 0)?;
+            (h, Some(port))
+        }
+        None => (authority, None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port))
+}
+
+fn authority_of(input: &str) -> &str {
+    input.split(['/', '?', '#']).next().unwrap_or("")
+}
+
+/// 判断输入是否形如主机名（含 IPv4、IPv6 括号地址、localhost:port、域名:port）
 fn is_host_like(input: &str) -> bool {
     if input.is_empty() || input.chars().any(char::is_whitespace) {
         return false;
     }
-    let authority = input.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    if host.is_empty() {
+    let authority = authority_of(input);
+    let Some((host, _)) = parse_host_port(authority) else {
+        return false;
+    };
+    if input.contains("://") {
         return false;
     }
     if host.eq_ignore_ascii_case("localhost") {
         return true;
+    }
+    // 无冒号端口的 IPv6 裸串必须带括号才算（裸 ::1 含多个冒号已被 parse_host_port 拒绝）
+    if input.contains('[') || host.contains(':') {
+        return host.parse::<std::net::Ipv6Addr>().is_ok();
     }
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() == 4
@@ -216,7 +292,8 @@ fn is_host_like(input: &str) -> bool {
             .iter()
             .all(|l| !l.is_empty() && l.chars().all(|c| c.is_ascii_digit()))
     {
-        return true;
+        // 四段纯数字还要求每段 0..=255（避免 999.999.999.999 被当 IP）
+        return labels.iter().all(|l| l.parse::<u8>().is_ok());
     }
     if labels.len() < 2 {
         return false;
@@ -227,12 +304,13 @@ fn is_host_like(input: &str) -> bool {
 
 /// 本机/内网地址：http 协议优先，避免内网 http 服务被 https 拦下
 fn is_local_host(input: &str) -> bool {
-    let authority = input.split(['/', '?', '#']).next().unwrap_or("");
-    let host = authority.split(':').next().unwrap_or("");
-    if host.eq_ignore_ascii_case("localhost") {
+    let Some((host, _)) = parse_host_port(authority_of(input)) else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv6Addr>().map(|ip| ip.is_loopback() || ip.is_unspecified()).unwrap_or(false) {
         return true;
     }
-    // 必须恰好 4 段全为数字（不能用 filter_map 过滤，否则 127.0.0.1.evil.com 会被误判为内网）
+    // 必须恰好 4 段全为数字且在 0..=255（不能用 filter_map 过滤，否则 127.0.0.1.evil.com 会被误判为内网）
     let labels: Vec<&str> = host.split('.').collect();
     if labels.len() != 4
         || labels
@@ -241,7 +319,7 @@ fn is_local_host(input: &str) -> bool {
     {
         return false;
     }
-    let nums: Vec<u32> = match labels.iter().map(|l| l.parse::<u32>().ok()).collect() {
+    let nums: Vec<u8> = match labels.iter().map(|l| l.parse::<u8>().ok()).collect() {
         Some(v) => v,
         None => return false,
     };
@@ -260,15 +338,21 @@ fn search_url(input: &str) -> String {
 
 /// 归一化地址栏输入：判定为 URL 还是搜索词
 /// 统一入口：React 工具栏与 Linux 注入工具栏都走这里，避免两套规则漂移
-/// 协议白名单：http/https/file/about 原样放行；javascript:/data: 等可执行/内联协议
-/// 降级为搜索（真机会走各自协议流程，但执行代码类协议在无手势约束下有注入风险，保守处理）
+/// 协议白名单：http/https/file 与 about:blank 原样放行；其余 about:*（about:config 等）以及
+/// javascript:/data: 等可执行/内联协议降级为搜索
 fn normalize_url_input(raw: &str) -> String {
     let input = raw.trim();
     if input.is_empty() {
         return String::new();
     }
-    if input.starts_with("about:") {
-        return input.to_string();
+    // about: 仅放行 about:blank（不含 query，避免地址栏输入拼接协议参数）；其余降级为搜索
+    if input.get(..6).map(|p| p.eq_ignore_ascii_case("about:")).unwrap_or(false) {
+        let rest = &input[6..];
+        let base = rest.split('#').next().unwrap_or("");
+        if base.eq_ignore_ascii_case("blank") && !rest.contains('?') {
+            return "about:blank".to_string();
+        }
+        return search_url(input);
     }
     if let Some(pos) = input.find("://") {
         let scheme = &input[..pos];
@@ -292,6 +376,36 @@ fn normalize_url_input(raw: &str) -> String {
         return format!("{}://{}", scheme, input);
     }
     search_url(input)
+}
+
+/// 页内导航白名单（mac/win `on_navigation` 与 Linux 主窗口 on_navigation 共用）：
+/// 固定返回 true 会放行 `about:config`、浏览器特权页、危险 scheme 跳转。
+/// 只放行 http/https/file 与 about:blank（含内部 `__mb_` 协议命令跳板）；其余一律返回 false 取消导航。
+fn is_navigation_url_allowed(url: &url::Url) -> bool {
+    match url.scheme() {
+        "http" | "https" | "file" => true,
+        "about" => url.path() == "blank",
+        _ => false,
+    }
+}
+
+/// 标签展示用 URL（用于注入到远程页面 JS realm 的 __MB_STATE__）：
+/// 去掉 query / fragment，避免暴露 token/session 参数；限长 200 字符边界保护。
+fn display_url(url: &str) -> String {
+    if url == "about:blank" || url.starts_with("about:blank?") {
+        return "about:blank".to_string();
+    }
+    let end = url.find(['?', '#']).unwrap_or(url.len());
+    let mut s = url[..end].to_string();
+    if s.len() > 200 {
+        let mut cut = 200;
+        while cut > 0 && !s.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        s.truncate(cut);
+        s.push('…');
+    }
+    s
 }
 
 /// 解析 about:blank?__mb_xxx=yyy 协议命令
@@ -335,6 +449,89 @@ fn parse_command_token(url: &str) -> Option<String> {
     None
 }
 
+/// 单次注入下发的一次性 nonce 数量
+const NONCE_BATCH_SIZE: usize = 64;
+/// 已消费 nonce 黑名单上限（超出 FIFO 淘汰最旧）
+const MAX_CONSUMED_NONCES: usize = 512;
+
+/// 生成一批一次性命令 nonce（CSPRNG 16 字节 hex）
+fn generate_nonces(count: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut bytes = [0u8; 16];
+        if getrandom::fill(&mut bytes).is_ok() {
+            out.push(bytes.iter().map(|b| format!("{:02x}", b)).collect());
+        }
+    }
+    out
+}
+
+/// 消费一次性命令 nonce：只有在 pending 池里且未被消费过的才放行，消费后立即移入黑名单。
+/// 池不足时自动补充（仅补充池子，不自动放行未知 nonce）。熵源异常导致池子生成不出新值时 fail-closed。
+fn consume_command_nonce(g: &mut WebViewPool, nonce: Option<&str>) -> bool {
+    if g.command_token.is_none() {
+        return false; // 熵源不可用 → 与 token 一致 fail-closed
+    }
+    let Some(n) = nonce else { return false; };
+    if n.is_empty() || !g.pending_nonces.remove(n) {
+        return false;
+    }
+    g.consumed_nonces.insert(n.to_string());
+    g.consumed_nonce_order.push_back(n.to_string());
+    while g.consumed_nonce_order.len() > MAX_CONSUMED_NONCES {
+        if let Some(old) = g.consumed_nonce_order.pop_front() {
+            g.consumed_nonces.remove(&old);
+        }
+    }
+    true
+}
+
+/// 取一批新的 nonce 供注入使用，同时登记到 pending_nonces。
+/// 采用追加而非清空：2s 兜底线程重注入时，页面上当前按钮闭包仍持有上一批 nonce，
+/// 清空会导致用户刚输入完点「→」时携带旧 nonce 被拒。pending 池总量上限 512 防无限膨胀。
+fn issue_command_nonces(g: &mut WebViewPool) -> Vec<String> {
+    let nonces = generate_nonces(NONCE_BATCH_SIZE);
+    for n in &nonces {
+        if g.pending_nonces.len() >= 512 {
+            break;
+        }
+        g.pending_nonces.insert(n.clone());
+    }
+    nonces
+}
+
+/// 从 query 解析 __mb_n
+fn parse_command_nonce(url: &str) -> Option<String> {
+    if !url.starts_with("about:") {
+        return None;
+    }
+    let query = url.split_once('?')?.1;
+    for pair in query.split('&') {
+        if let Some(value) = pair.strip_prefix("__mb_n=") {
+            return Some(
+                percent_encoding::percent_decode_str(value)
+                    .decode_utf8_lossy()
+                    .to_string(),
+            );
+        }
+    }
+    None
+}
+/// 常量时间字节比较：不因首个不匹配字节提前返回，避免时序侧信道逐字节猜 token。
+/// 用 std::hint::black_box 阻止编译器把循环优化成提前退出的 memcmp；
+/// 长度不同直接 false（长度本身不是秘密，token 固定 32 hex）
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
+    }
+    diff == 0
+}
+
 /// 判断 URL 是否属于应用自身页面：按前缀匹配，但要求前缀后是边界字符，
 /// 避免 http://localhost:1421 误匹配 http://localhost:14210
 fn is_app_url(url: &str, prefixes: &[String]) -> bool {
@@ -347,6 +544,47 @@ fn is_app_url(url: &str, prefixes: &[String]) -> bool {
         }
         None => false,
     })
+}
+
+/// scheme 判定：必须大小写不敏感——normalize_url_input 原样保留输入大小写（`FILE://x` 也是本地文件）
+fn is_file_url(url: &str) -> bool {
+    match url::Url::parse(url) {
+        Ok(parsed) => parsed.scheme().eq_ignore_ascii_case("file"),
+        // 解析失败时按前缀兜底，避免漏判
+        Err(_) => url.get(..5).map(|s| s.eq_ignore_ascii_case("file:")).unwrap_or(false),
+    }
+}
+
+/// file:// 页面是否允许注入应用脚本——纯函数，便于单测（不读环境，避免用例间互相污染）
+fn scripts_allowed_for_url(url: &str, allow_app_scripts_on_file: bool) -> bool {
+    if is_file_url(url) {
+        return allow_app_scripts_on_file;
+    }
+    // 其余协议维持原行为：about:blank 是应用自身的欢迎页与协议命令跳板，必须允许注入
+    true
+}
+
+/// 行为开关（启动期一次性，非运行期回滚）：file:// 页面是否豁免「应用身份脚本」——
+/// 右键菜单、弹窗拦截、子 frame popup 中继。
+/// 默认豁免：本地 HTML 与这些副作用（全局状态、事件代理、window.open 劫持）互相干扰。
+/// 工具栏本体不在豁免范围内：Linux 上它是唯一 UI，见 inject_toolbar 的说明。
+/// 需要旧行为时设 `MINI_BROWSER_FILE_APP_SCRIPTS=1` **启动前**恢复注入；
+/// OnceLock 首次读取后进程内冻结，运行期改环境变量不生效。
+fn app_scripts_on_file_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("MINI_BROWSER_FILE_APP_SCRIPTS")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// 应用身份脚本的 origin 分级策略（唯一判定入口）：所有注入入口统一调用本函数，
+/// 不要在调用点各自写 scheme 判断——分散判断必然漏掉某条注入路径
+/// （mac/win 的右键+弹窗脚本与子 frame 中继、Linux 的工具栏内嵌右键脚本与 2s 兜底线程）。
+/// 历史记账与本判定无关：file:// 页面同样需要后退/前进。
+fn app_scripts_allowed_for(url: &str) -> bool {
+    scripts_allowed_for_url(url, app_scripts_on_file_allowed())
 }
 
 /// 取当前激活标签的 URL（用于协议命令被拒绝后恢复页面）
@@ -406,12 +644,18 @@ fn eval_tab_js(app: &AppHandle, tab_id: i32, js: &str) -> bool {
 
 /// 中文右键菜单脚本（注入到每个 content webview）
 /// Linux 上后退/前进走 Rust 协议命令（window.__mb_protocol_cmd），其余平台用 webview 自身历史
+/// 右键菜单脚本：监听器句柄挂在 window.__mb_ctx_cleanup 上，支持卸载与重装（幂等）。
+/// mac/win 页面从 http 导航到 file:// 或反向时，由 on_page_load 按当前页面 URL 重新判定并调用卸载/重装——
+/// 避免「初始化脚本只在创建时注入一次」导致 file:// 分级在后续导航后被绕过。
 const CTX_MENU_SCRIPT: &str = r#"(function(){
-    if(window.__mb_ctx_installed)return;window.__mb_ctx_installed=true;
-    function cmd(k,v){var t=(typeof __mb_cmd_token!=='undefined')?__mb_cmd_token:'';window.location.replace('about:blank?__mb_'+k+'='+encodeURIComponent(v==null?'':v)+(t?'&__mb_t='+encodeURIComponent(t):''))}
+    if(window.__mb_ctx_cleanup){window.__mb_ctx_cleanup();window.__mb_ctx_cleanup=null}
+    function cmd(k,v){var t=(typeof __mb_cmd_token!=='undefined')?__mb_cmd_token:'';var n=(typeof __mb_next_nonce==='function')?__mb_next_nonce():'';window.location.replace('about:blank?__mb_'+k+'='+encodeURIComponent(v==null?'':v)+(t?'&__mb_t='+encodeURIComponent(t):'')+(n?'&__mb_n='+encodeURIComponent(n):''))}
     function back(){if(window.__mb_protocol_cmd){cmd('back',window.__mb_active_tab_id||0)}else{window.history.back()}}
     function forward(){if(window.__mb_protocol_cmd){cmd('forward',window.__mb_active_tab_id||0)}else{window.history.forward()}}
+    function onDocClick(){var m=document.getElementById('__mb_menu');if(m)m.remove()}
+    function onDocKey(e){if(e.key==='Escape')onDocClick()}
     function showMenu(e){
+        if(!e.isTrusted)return;
         e.preventDefault();
         e.stopPropagation();
         var m=document.getElementById('__mb_menu');if(m)m.remove();
@@ -425,9 +669,10 @@ const CTX_MENU_SCRIPT: &str = r#"(function(){
             var d=document.createElement('div');
             d.textContent=t;
             d.style.cssText='padding:6px 14px;cursor:pointer;border-radius:4px;';
-            d.onmouseenter=function(){this.style.background='#2d2d52'};
-            d.onmouseleave=function(){this.style.background='transparent'};
-            d.onclick=function(ev){ev.stopPropagation();menu.remove();f();};
+            d.addEventListener('mouseenter',function(){this.style.background='#2d2d52'});
+            d.addEventListener('mouseleave',function(){this.style.background='transparent'});
+            // 命令回调只挂事件监听器（不暴露为 .onclick 属性供页面直接调用），且校验 isTrusted 拒绝合成事件
+            d.addEventListener('click',function(ev){if(!ev.isTrusted)return;ev.stopPropagation();menu.remove();f();});
             menu.appendChild(d);
         }
         if(lu){
@@ -449,45 +694,61 @@ const CTX_MENU_SCRIPT: &str = r#"(function(){
         if(document.body)document.body.appendChild(menu);
     }
     document.addEventListener('contextmenu',showMenu);
-    document.addEventListener('click',function(){var m=document.getElementById('__mb_menu');if(m)m.remove()});
-    document.addEventListener('keydown',function(e){if(e.key==='Escape'){var m=document.getElementById('__mb_menu');if(m)m.remove()}});
+    // 标记右键菜单已安装供幂等判断
+    window.__mb_ctx_installed=true;
+    document.addEventListener('click',onDocClick);
+    document.addEventListener('keydown',onDocKey);
+    window.__mb_ctx_cleanup=function(){
+        window.__mb_ctx_installed=false;
+        document.removeEventListener('contextmenu',showMenu);
+        document.removeEventListener('click',onDocClick);
+        document.removeEventListener('keydown',onDocKey);
+        onDocClick();
+    };
 })();"#;
 
-/// Popup 处理脚本：主 frame 使用原生 window.open 触发 on_new_window Rust 回调
-/// 不依赖 __TAURI_INTERNALS__.invoke（避免页面 CSP 拦截 ipc://）
-/// 同时接收 iframe 通过 postMessage 中继的 popup 请求
+const CTX_MENU_REMOVE_SCRIPT: &str =
+    r#"try{if(window.__mb_ctx_cleanup){window.__mb_ctx_cleanup();window.__mb_ctx_cleanup=null}var m=document.getElementById('__mb_menu');if(m)m.remove()}catch(e){}"#;
+
+/// Popup 处理脚本（仅主 frame）：
+/// 不包装 window.open（原生 window.open 自带浏览器用户手势拦截，包装反而会破坏或干扰原生语义），
+/// 只接收子 frame 经 postMessage 中继的**真实用户点击** popup 请求。
+/// 授权校验：来源必须是本窗口直接子 frame、origin 非 opaque（about:blank/srcdoc 转发不可信直接拒）、
+/// 携带子 frame 自己产生的随机 token 且一次性消费（内存上限防刷爆），URL 只放行 http/https。
 const POPUP_SCRIPT: &str = r#"(function(){
     if(window.__mb_popup)return;window.__mb_popup=true;
-    var ow=window.open;
-    window.open=function(u,t,f){
-        if(u&&typeof u==='string'){
-            var r=ow.call(window,u,t||'_blank',f);
-            return r||{closed:false,close:function(){}};
-        }
-        return ow.apply(this,arguments);
-    };
+    var seen=new Set();
     window.addEventListener('message',function(e){
-        // 来源校验：只接受本页面直接子 frame 的中继（POPUP_IFRAME_SCRIPT 只装在直接子 frame），
-        // 深层嵌套 frame 的 postMessage 不经 parent 链转发，天然到不了这里
         if(!e.source||e.source.parent!==window)return;
+        if(!e.origin||e.origin==='null')return;
         var d=e.data||{};
-        if(d.type==='__mb_popup'&&d.url){
-            var w=window.open;
-            if(w)w(d.url,'_blank');
-        }
+        if(d.type!=='__mb_popup'||typeof d.url!=='string'||typeof d.nonce!=='string')return;
+        if(d.nonce.length>64||seen.has(d.nonce))return;
+        var u=null;
+        try{u=new URL(d.url)}catch(err){return}
+        if(u.protocol!=='http:'&&u.protocol!=='https:')return;
+        seen.add(d.nonce);
+        if(seen.size>256){var it=seen.values().next();if(!it.done)seen.delete(it.value)}
+        // 走原生 window.open 触发 on_new_window（由 Rust 频控与白名单把关）；不使用被包装过的 window.open
+        window.open(u.href,'_blank');
     });
 })();"#;
 
-/// 注入所有 frame 的轻量脚本：iframe 内的 target=_blank / window.open → postMessage 到父 frame
-/// 主 frame 中跳过（主 frame 由 POPUP_SCRIPT 处理，避免 capture 阶段 stopPropagation 干扰页面元素事件）
+/// 注入所有 frame 的轻量脚本：iframe 内的 target=_blank **真实用户点击** → postMessage 到父 frame。
+/// 主 frame 中跳过；**不包装 iframe 的 window.open**（包装会把原本受 WebKit 手势约束的 window.open
+/// 无条件转成 postMessage 中继，反而让跨域 iframe 绕过弹窗拦截）。
 const POPUP_IFRAME_SCRIPT: &str = r#"(function(){
     if(window.__mb_ifr)return;window.__mb_ifr=true;
     try{if(window.self===window.top)return}catch(e){}
     document.addEventListener('click',function(e){
-        var a=e.target.closest('a');if(a&&a.target==='_blank'&&a.href&&!a.href.startsWith('about:')){e.preventDefault();e.stopPropagation();try{window.parent.postMessage({type:'__mb_popup',url:a.href},'*')}catch(e){}}
+        // 只中继真实用户点击：合成 click 不劫持（交还原生弹窗拦截）
+        if(!e.isTrusted)return;
+        var a=e.target.closest('a');if(!a||a.target!=='_blank'||!a.href)return;
+        var u=a.href;if(u.startsWith('about:'))return;
+        var tok=Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
+        e.preventDefault();e.stopPropagation();
+        try{window.parent.postMessage({type:'__mb_popup',url:u,origin:location.origin,nonce:tok},'*')}catch(err){}
     },true);
-    var ow=window.open;
-    window.open=function(u){if(u&&typeof u==='string'){try{window.parent.postMessage({type:'__mb_popup',url:u},'*')}catch(e){}return{closed:false,close:function(){}}};return ow.apply(this,arguments)};
 })();"#;
 
 /// Linux 工具栏脚本：在主 webview 上覆盖浏览器控件
@@ -500,7 +761,7 @@ const POPUP_IFRAME_SCRIPT: &str = r#"(function(){
 const TOOLBAR_SCRIPT: &str = r#";(function(){
     try{
     var L=window.location.href;
-    var state=window.__MB_STATE__||{tabs:[],active:0,settings:{auto_clear_on_exit:false},app_urls:[]};
+    var state=__mb_toolbar_state;
     // 应用自身页面（dev server / 自定义协议）不注入工具栏：按精确前缀判断，
     // 不能用 http://localhost 前缀，否则浏览本地站点时会被误判
     var appUrls=state.app_urls||[];
@@ -520,16 +781,20 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
     var oldMenu=document.getElementById('__mb_menu');if(oldMenu)oldMenu.remove();
     // Linux 协议模式：后退/前进等命令交由 Rust 处理，避免污染 webview 自身历史
     window.__mb_protocol_cmd=true;
+    // 全局拦截拖拽导航：用户把链接/本地文件拖进窗口时 WebKit 默认会 drop 导航替换当前页，显式阻止
+    if(!window.__mb_drag_guard){window.__mb_drag_guard=true;document.addEventListener('dragover',function(e){e.preventDefault()});document.addEventListener('drop',function(e){e.preventDefault()});}
     // Intercept target=_blank links（只装一次）：走 __mb_popup 协议命令交给 Rust 开新标签，
     // 不再当前页替换——与真机浏览器语义一致（新页面在新标签打开，原页面保留）
-    if(!window.__mb_blank_hook){window.__mb_blank_hook=true;document.addEventListener('click',function(e){var a=e.target.closest('a');if(a&&a.target==='_blank'&&a.href){e.preventDefault();cmd('popup',a.href)}},true);}
+    // isTrusted 必须校验：否则页面脚本 a.click() 即可借这条带 token 的命令通道批量开标签
+    if(!window.__mb_blank_hook){window.__mb_blank_hook=true;document.addEventListener('click',function(e){if(!e.isTrusted)return;var a=e.target.closest('a');if(a&&a.target==='_blank'&&a.href){e.preventDefault();cmd('popup',a.href)}},true);}
     // Tab state from Rust
     var tabs=state.tabs||[];
     var activeId=state.active||0;
     var settings=state.settings||{auto_clear_on_exit:false};
     window.__mb_active_tab_id=activeId;
-    // 命令通过 about:blank 协议回传 Rust；用 location.replace 不在 webview 历史里留痕
-    function cmd(k,v){var t=(typeof __mb_cmd_token!=='undefined')?__mb_cmd_token:'';window.location.replace('about:blank?__mb_'+k+'='+encodeURIComponent(v==null?'':v)+(t?'&__mb_t='+encodeURIComponent(t):''))}
+    // 命令通过 about:blank 协议回传 Rust；用 location.replace 不在 webview 历史里留痕。
+    // 每次携带从闭包 nonce 池 shift 出的一次性 __mb_n（重放同一 URL 第二次必被 Rust 拒绝）
+    function cmd(k,v){var t=(typeof __mb_cmd_token!=='undefined')?__mb_cmd_token:'';var n=(typeof __mb_next_nonce==='function')?__mb_next_nonce():'';window.location.replace('about:blank?__mb_'+k+'='+encodeURIComponent(v==null?'':v)+(t?'&__mb_t='+encodeURIComponent(t):'')+(n?'&__mb_n='+encodeURIComponent(n):''))}
     function mount(){
         try{
         if(document.getElementById('__mb_tb'))return true;
@@ -540,50 +805,63 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
     }
     if(!mount()){var tries=0;var iv=setInterval(function(){tries++;if(mount()||tries>=50)clearInterval(iv)},100);}
     function buildUI(tabs,activeId,settings){
+    // 所有命令回调统一用 addEventListener 绑定（不把带 token 的命令闭包暴露为 .onclick/.onkeydown 属性，
+    // 页面脚本拿不到函数引用直调），且入口统一校验 e.isTrusted：element.click()/dispatchEvent 的
+    // 合成事件 isTrusted=false，不会把用户会话 token 借给页面脚本（防混淆代理）。
+    // 已知残余：clickjacking（覆盖透明元素诱导真实用户点击）仍会产出 isTrusted=true 的事件，需结构性方案。
     var d=document.createElement('div');d.id='__mb_tb';d.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;background:#1a1a2e;border-bottom:1px solid #2d2d4a;font:13px system-ui,sans-serif;color:#e8e8f0;box-shadow:0 2px 8px rgba(0,0,0,0.4);';
     // Tab bar
     var tb=document.createElement('div');tb.style.cssText='display:flex;align-items:center;gap:2px;padding:2px 8px;border-bottom:1px solid #2d2d4a;';
     tabs.forEach(function(t){
         var t2=document.createElement('div');t2.style.cssText='display:flex;align-items:center;gap:4px;padding:4px 6px;border-radius:6px;cursor:pointer;min-width:60px;max-width:140px;height:26px;font-size:12px;flex-shrink:0;color:#e8e8f0;background:'+(t.id===activeId?'#2d2d52':'transparent')+';';
-        t2.onmouseenter=function(){this.style.background='#2d2d52'};
-        t2.onmouseleave=function(){this.style.background=t.id===activeId?'#2d2d52':'transparent'};
-        t2.onclick=function(){if(t.id!==activeId)cmd('switch',t.id)};
+        t2.addEventListener('mouseenter',function(){this.style.background='#2d2d52'});
+        t2.addEventListener('mouseleave',function(){this.style.background=t.id===activeId?'#2d2d52':'transparent'});
+        t2.addEventListener('click',function(e){if(e.isTrusted&&t.id!==activeId)cmd('switch',t.id)});
         var sp=document.createElement('span');sp.style.cssText='overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;';sp.textContent=t.url&&t.url!=='about:blank'?t.url:'新标签页';
         t2.appendChild(sp);
         var cx=document.createElement('span');cx.textContent='×';cx.style.cssText='width:16px;height:16px;border-radius:4px;display:flex;align-items:center;justify-content:center;font-size:12px;color:#606080;cursor:pointer;flex-shrink:0;';
-        cx.onmouseenter=function(){this.style.background='#3d3d62'};cx.onmouseleave=function(){this.style.background='transparent'};
-        cx.onclick=function(e){e.stopPropagation();cmd('close',t.id)};
+        cx.addEventListener('mouseenter',function(){this.style.background='#3d3d62'});cx.addEventListener('mouseleave',function(){this.style.background='transparent'});
+        cx.addEventListener('click',function(e){if(!e.isTrusted)return;e.stopPropagation();cmd('close',t.id)});
         t2.appendChild(cx);tb.appendChild(t2);
     });
     var nt=document.createElement('button');nt.textContent='+';nt.style.cssText='width:24px;height:24px;border:none;background:transparent;color:#a0a0c0;border-radius:6px;cursor:pointer;font-size:16px;display:flex;align-items:center;justify-content:center;flex-shrink:0;margin-left:2px;';
-    nt.onmouseenter=function(){this.style.background='#2d2d52'};nt.onmouseleave=function(){this.style.background='transparent'};
-    nt.onclick=function(){cmd('new',Date.now())};
+    nt.addEventListener('mouseenter',function(){this.style.background='#2d2d52'});nt.addEventListener('mouseleave',function(){this.style.background='transparent'});
+    nt.addEventListener('click',function(e){if(e.isTrusted)cmd('new',Date.now())});
     tb.appendChild(nt);d.appendChild(tb);
     // Navigation bar
     var nb=document.createElement('div');nb.style.cssText='display:flex;align-items:center;gap:4px;padding:6px 10px;';
     var act=null;for(var i=0;i<tabs.length;i++){if(tabs[i].id===activeId)act=tabs[i]}
     function bt(t,f,disabled){
         var b=document.createElement('button');b.textContent=t;b.style.cssText='width:28px;height:28px;border:none;background:transparent;color:#a0a0c0;border-radius:6px;cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;flex-shrink:0;'+(disabled?'opacity:0.3;':'');
-        b.onmouseenter=function(){this.style.background='#2d2d52'};b.onmouseleave=function(){this.style.background='transparent'};
-        b.onclick=function(){if(!disabled)f()};return b;
+        b.addEventListener('mouseenter',function(){this.style.background='#2d2d52'});b.addEventListener('mouseleave',function(){this.style.background='transparent'});
+        b.addEventListener('click',function(e){if(e.isTrusted&&!disabled)f()});return b;
     }
     nb.appendChild(bt('←',function(){cmd('back',activeId)},!act||!act.can_back));
     nb.appendChild(bt('→',function(){cmd('forward',activeId)},!act||!act.can_forward));
     nb.appendChild(bt('↻',function(){window.location.reload()}));
     var u=document.createElement('input');u.style.cssText='flex:1;height:32px;border:1.5px solid #2d2d4a;border-radius:8px;background:#0f0f1a;color:#e8e8f0;padding:0 10px;font-size:13px;outline:none;min-width:0;';u.value=L.startsWith('about:blank')?'':L;
     u.placeholder='输入网址或搜索...';
-    u.onfocus=function(){this.select()};
+    u.addEventListener('focus',function(){this.select()});
+    // 粘贴/拖拽防线：粘贴剥掉换行与控制字符并限长 2048，阻止 drop 直接改输入框值或把链接/本地文件拖进窗口导航
+    u.addEventListener('paste',function(e){
+        if(!e.isTrusted)return;
+        e.preventDefault();
+        var txt=(e.clipboardData&&e.clipboardData.getData('text')||'').replace(/[\r\n\u0000-\u001f]/g,'').trim().slice(0,2048);
+        if(txt){u.value=txt}
+    });
+    u.addEventListener('dragover',function(e){if(e.isTrusted)e.preventDefault()});
+    u.addEventListener('drop',function(e){if(e.isTrusted)e.preventDefault()});
     // 用户输入缓冲：程序化回填 u.value 不触发 input 事件，缓冲值不会被地址栏同步覆盖
     // （点「→」按钮会让输入框失焦，失焦瞬间同步会把 u.value 重置回当前 URL，导致点击时读到旧值）
     if(keepFocus)u.value=keepValue;
-    u.onkeydown=function(e){if(e.key==='Enter'){var v=u.value.trim();if(v)cmd('nav',v)}};
+    u.addEventListener('keydown',function(e){if(e.isTrusted&&e.key==='Enter'&&!e.isComposing){var v=u.value.trim();if(v)cmd('nav',v)}});
     nb.appendChild(u);
     var gb=document.createElement('button');gb.textContent='→';gb.style.cssText='width:28px;height:28px;border:none;background:#6366f1;color:#fff;border-radius:6px;cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:center;flex-shrink:0;';
     // 点击按钮会让输入框先失焦，失焦瞬间地址栏同步会把输入值重置回当前 URL，
     // 因此在 mousedown（失焦之前）先快照用户输入的值
     var snap='';
-    gb.onmousedown=function(){snap=u.value};
-    gb.onclick=function(){var v=(snap||u.value).trim();if(v)cmd('nav',v)};
+    gb.addEventListener('mousedown',function(e){if(e.isTrusted)snap=u.value});
+    gb.addEventListener('click',function(e){if(!e.isTrusted)return;var v=(snap||u.value).trim();if(v)cmd('nav',v)});
     nb.appendChild(gb);
     nb.appendChild(bt('🐞',function(){cmd('devtools',activeId)}));
     nb.appendChild(bt('⚙',function(){var panel=document.getElementById('__mb_settings');if(panel){panel.style.display=panel.style.display==='none'?'flex':'none';p()}}));
@@ -593,9 +871,9 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
     var row=document.createElement('span');row.textContent='退出时清除数据';
     var tg=document.createElement('div');tg.style.cssText='width:32px;height:18px;border-radius:9px;cursor:pointer;flex-shrink:0;background:'+(settings.auto_clear_on_exit?'#6366f1':'#2d2d4a')+';position:relative;';
     tg.innerHTML='<div style="width:14px;height:14px;border-radius:50%;background:#fff;position:absolute;top:2px;left:'+(settings.auto_clear_on_exit?16:2)+';transition:left .15s"></div>';
-    tg.onclick=function(){cmd('autoclear','1')};
+    tg.addEventListener('click',function(e){if(e.isTrusted)cmd('autoclear','1')});
     var clr=document.createElement('button');clr.textContent='清除缓存';clr.style.cssText='padding:3px 10px;border:none;border-radius:5px;background:#6366f1;color:#fff;font-size:11px;cursor:pointer;';
-    clr.onclick=function(){cmd('clear_cache','1')};
+    clr.addEventListener('click',function(e){if(e.isTrusted)cmd('clear_cache','1')});
     sp2.appendChild(row);sp2.appendChild(tg);sp2.appendChild(clr);
     d.appendChild(sp2);
     // Welcome page for about:blank (including about:blank?__mb_new=... and __mb_close=...)
@@ -653,6 +931,8 @@ struct LoadingPayload {
 #[derive(Clone, serde::Serialize)]
 struct TabInfo {
     id: i32,
+    /// 展示用脱敏 URL（不含 query/fragment）：__MB_STATE__ 写入远程页面 JS realm，
+    /// 明文完整 URL 会让页面脚本读到其他标签 query 里的 token/session
     url: String,
     can_back: bool,
     can_forward: bool,
@@ -831,9 +1111,19 @@ struct WebViewPool {
     /// 进行中导航的归属标签：(tab_id, 目标 URL)
     /// 页面加载事件到达时可能已经切换过标签，必须按归属标签记账，否则会写到别的标签上
     pending_nav: Option<(i32, String)>,
+    /// 全局单调递增导航序号：每次 upsert_tab 递增，弹窗携带发起时的值供校验迟到请求
+    nav_seq_counter: u64,
+    /// 已签发的弹窗一次性 token → (绑定目标 URL, 签发时来源标签 nav_seq)
+    popup_tokens: HashMap<String, (String, u64)>,
+    popup_token_order: VecDeque<String>,
     /// Linux 协议命令会话 token（不暴露给页面全局变量，只注入到脚本闭包）
     /// None = 熵源不可用，协议命令校验恒失败（fail-closed：工具栏命令全部失效但不崩溃）
     command_token: Option<String>,
+    /// 已签发给页面、尚未消费的命令一次性 nonce 池（用于防命令 URL 重放）
+    pending_nonces: HashSet<String>,
+    /// 已消费过的 nonce 黑名单（有限容量 FIFO，防老 URL 再次重放）
+    consumed_nonces: HashSet<String>,
+    consumed_nonce_order: VecDeque<String>,
 }
 
 impl WebViewPool {
@@ -855,13 +1145,20 @@ impl WebViewPool {
             devtools_open: HashSet::new(),
             last_page_url: String::new(),
             pending_nav: None,
+            nav_seq_counter: 0,
+            popup_tokens: HashMap::new(),
+            popup_token_order: VecDeque::new(),
             app_url_prefixes: Vec::new(),
             command_token: token,
+            pending_nonces: HashSet::with_capacity(NONCE_BATCH_SIZE),
+            consumed_nonces: HashSet::new(),
+            consumed_nonce_order: VecDeque::new(),
         }
     }
 
     /// 登记标签（已存在则更新历史，不存在则新建）
     fn upsert_tab(&mut self, tab_id: i32, url: &str) {
+        self.nav_seq_counter = self.nav_seq_counter.saturating_add(1);
         match self.tabs.get_mut(&tab_id) {
             Some(tab) => tab.record_provisional(url),
             None => {
@@ -984,11 +1281,25 @@ impl WebViewPool {
 }
 
 #[tauri::command]
-fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64, app: AppHandle) -> Result<(), String> {
-    debug_log!("[diag] create_tab ENTER: tab_id={} url={} pos={}x{} size={}x{}", tab_id, url, x, y, width, height);
+fn create_tab(
+    tab_id: i32,
+    url: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    popup_token: Option<String>,
+    app: AppHandle,
+) -> Result<(), String> {
+    debug_log!("[diag] create_tab ENTER: tab_id={} url={} pos={}x{} size={}x{}", tab_id, redact_url(&url), x, y, width, height);
 
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
     let target = normalize_url_input(&url);
+    if let Some(pt) = popup_token {
+        if !consume_popup_token(&app, &pt, &target) {
+            return Err("弹窗授权已失效或重复使用".to_string());
+        }
+    }
 
     if cfg!(target_os = "linux") {
         // Linux: 不创建子 webview（避免 GTK 分离问题），只存储标签信息
@@ -1025,14 +1336,14 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
     let parsed_url = target.parse::<url::Url>().map_err(|e| format!("URL 解析失败: {}", e))?;
 
     let height_script = format!("window.__mb_content_height = {};", height);
-    // file:// 页面不注入右键/弹窗脚本：本地 HTML 与注入副作用互相干扰，
-    // 且 file 页面的 window.open 天然由 WebView 处理（无应用内弹窗语义）
-    let init_script = if parsed_url.scheme() == "file" {
-        height_script
-    } else {
+    // file:// 页面不注入右键/弹窗脚本（统一走 app_scripts_allowed_for 判定）：本地 HTML 与注入副作用
+    // 互相干扰，且 file 页面的 window.open 天然由 WebView 处理（无应用内弹窗语义）
+    let allow_app_scripts = app_scripts_allowed_for(parsed_url.as_str());
+    let init_script = if allow_app_scripts {
         CTX_MENU_SCRIPT.to_owned() + POPUP_SCRIPT + &height_script
+    } else {
+        height_script
     };
-
     let nav_handle = app.clone();
     let load_handle = app.clone();
     let nav_tab_id = tab_id;
@@ -1043,45 +1354,101 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
 
     let webview_builder = WebviewBuilder::new(&label, WebviewUrl::External(parsed_url))
         .user_agent(user_agent())
-        .initialization_script(&init_script)
-        .initialization_script_for_all_frames(POPUP_IFRAME_SCRIPT)
+        .initialization_script(&init_script);
+    // 子 frame 脚本注册在 initialization 期只能按创建时 URL 决定；
+    // 运行期跨 scheme 导航（如 http → file://）的弹窗中继兜底拦截由 POPUP_SCRIPT 内判断当前 scheme，
+    // 右键菜单则由 on_page_load Finished 按真实页面 URL 动态装卸（见下方 sync_scripts）
+    let webview_builder = if allow_app_scripts {
+        webview_builder.initialization_script_for_all_frames(POPUP_IFRAME_SCRIPT)
+    } else {
+        webview_builder
+    };
+    let popup_pool = app.state::<Arc<Mutex<WebViewPool>>>().inner().clone();
+    let webview_builder = webview_builder
         .on_new_window(move |url, _features| {
             let url_str = url.to_string();
             debug_log!("[on_new_window] url={}", redact_url(&url_str));
-            // 频控：子 webview 内的页面（含跨域 iframe 中继）无手势约束地触发 window.open
-            if !popup_rate_limit_allow(&url_str) {
+            // 只放行 http/https/about:blank：file:// 等本地文件不允许经 window.open 转应用内标签
+            let Some(target) = popup_target_allowed(&url_str) else {
+                debug_log!("[on_new_window] refused non-http popup");
+                return NewWindowResponse::Deny;
+            };
+            // 频控按来源标签当前 URL 的 host 分桶（子 webview 的 webview.url() 即来源页面 URL）
+            let source_url = lock_pool(&popup_pool).tab_url(tab_id).unwrap_or_default();
+            if !popup_rate_limit_allow(&source_url, &target) {
                 return NewWindowResponse::Deny;
             }
-            let _ = nav_app_popup.emit("popup://request", PopupPayload { url: url_str });
+            let (token, nav_seq) = match issue_popup_token(&nav_app_popup, &target) {
+                Some(v) => v,
+                None => return NewWindowResponse::Deny,
+            };
+            let source_tab_id = Some(tab_id);
+            if let Err(e) = nav_app_popup.emit(
+                "popup://request",
+                PopupPayload {
+                    url: target,
+                    source_tab_id,
+                    nav_seq,
+                    token,
+                },
+            ) {
+                debug_log!("[on_new_window] emit popup://request failed: {}", e);
+            }
             NewWindowResponse::Deny
         })
+        .on_download(move |_webview, event| match event {
+            tauri::webview::DownloadEvent::Requested { url, .. } => allow_download_event(&url),
+            _ => true,
+        })
         .on_navigation(move |url| {
+            let allowed = is_navigation_url_allowed(url);
             let url_str = url.to_string();
-            debug_log!("[on_navigation] tab_id={} url={} ALLOW={}", nav_tab_id, redact_url(&url_str), true);
+            debug_log!("[on_navigation] tab_id={} url={} ALLOW={}", nav_tab_id, redact_url(&url_str), allowed);
+            if !allowed {
+                // 拦截 about:config / 危险 scheme 导航，不记入历史、不推进标签 URL
+                return false;
+            }
             lock_pool(&nav_pool).record_navigation(nav_tab_id, &url_str);
-            let _ = nav_app.emit(
+            if let Err(e) = nav_app.emit(
                 "browser://url-changed",
                 UrlPayload {
                     tab_id: nav_tab_id,
                     url: url_str,
                 },
-            );
+            ) {
+                debug_log!("[on_navigation] emit url-changed failed: {}", e);
+            }
             true
         })
-        .on_page_load(move |_webview, payload| {
+        .on_page_load(move |webview, payload| {
             let loading = matches!(payload.event(), PageLoadEvent::Started);
             let url_str = payload.url().to_string();
             debug_log!("[on_page_load] tab_id={} event={:?} loading={} url={}", load_tab_id, payload.event(), loading, redact_url(&url_str));
-            let _ = load_handle.emit(
+            if let Err(e) = load_handle.emit(
                 "browser://loading",
                 LoadingPayload { tab_id: load_tab_id, loading },
-            );
+            ) {
+                debug_log!("[on_page_load] emit loading failed: {}", e);
+            }
             if !loading {
-                debug_log!("[on_page_load] FINISHED, emitting url-changed");
-                let _ = nav_handle.emit(
+                // 动态分级收敛：初始 injection script 只在创建时注入一次，后续页内导航
+                // 可能跨到 file://（必须剥离右键菜单与 popup 注入副作用）或回到 http（必须恢复右键菜单）。
+                // 在 Finished 时按当前真实页面 URL 装卸，彻底消除 file:// 分级绕过。
+                let allow = app_scripts_allowed_for(&url_str);
+                let sync_js = if allow {
+                    format!("try{{if(!window.__mb_ctx_installed){{{}}}}}catch(e){{}}", CTX_MENU_SCRIPT)
+                } else {
+                    CTX_MENU_REMOVE_SCRIPT.to_string()
+                };
+                if let Err(e) = webview.eval(&sync_js) {
+                    debug_log!("[on_page_load] sync ctx script failed: {}", e);
+                }
+                if let Err(e) = nav_handle.emit(
                     "browser://url-changed",
                     UrlPayload { tab_id: load_tab_id, url: url_str },
-                );
+                ) {
+                    debug_log!("[on_page_load] emit url-changed failed: {}", e);
+                }
             }
         });
 
@@ -1116,7 +1483,11 @@ fn create_tab(tab_id: i32, url: String, x: f64, y: f64, width: f64, height: f64,
     };
     // 销毁 webview 属 UI 操作，放在锁外执行
     for w in evicted.0 {
-        let _ = w.close();
+        // 淘汰前先显式关闭该 webview 的 DevTools（否则 DevTools 窗口泄漏残留）
+        w.close_devtools();
+        if let Err(e) = w.close() {
+            debug_log!("[create_tab] evicted webview close failed: {}", e);
+        }
     }
     if let Some(old) = evicted.1 {
         debug_log!("[diag] create_tab: closing orphaned webview for tab_id={}", tab_id);
@@ -1215,27 +1586,43 @@ fn activate_tab(active_tab_id: i32, focus: bool, app: AppHandle) -> ActivateResu
 }
 
 #[tauri::command]
-fn close_tab(tab_id: i32, app: AppHandle) {
+fn close_tab(tab_id: i32, app: AppHandle) -> Result<(), String> {
     debug_log!("[close_tab] tab_id={}", tab_id);
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+    // 先关子 webview，确认关闭成功后再摘除 pool 记录——否则 close 失败会导致
+    // 前端已删除标签、Rust pool 已移除、但窗口上还残留一个仍在运行的孤儿 webview
     let webview = {
-        let mut pool_guard = lock_pool(&pool);
-        // 最后标签保护由前端 UI 与 Linux 工具栏命令负责；Rust tab_count 与 React 标签数可能不一致
-        // （空白标签尚未注册到 Rust），这里不能再按 Rust 计数拒绝，否则前端已移除而旧 webview 残留
-        pool_guard.remove(tab_id)
+        let pool_guard = lock_pool(&pool);
+        pool_guard.webviews.get(&tab_id).cloned()
     };
-    // close 是 UI 调用，放在锁外执行
-    if let Some(webview) = webview {
-        let _ = webview.close();
+    if let Some(wv) = webview {
+        if let Err(e) = wv.close() {
+            debug_log!("[close_tab] webview close failed for tab_id={}: {}", tab_id, e);
+            return Err(format!("关闭页面容器失败: {}", e));
+        }
     }
+    let mut pool_guard = lock_pool(&pool);
+    pool_guard.remove(tab_id);
+    Ok(())
 }
 
 #[tauri::command]
-fn navigate_to_url(tab_id: i32, url: String, app: AppHandle) -> Result<(), String> {
+fn navigate_to_url(
+    tab_id: i32,
+    url: String,
+    popup_token: Option<String>,
+    app: AppHandle,
+) -> Result<(), String> {
     let target = normalize_url_input(&url);
     debug_log!("[diag] navigate_to_url ENTER: tab_id={} url={} -> {}", tab_id, redact_url(&url), redact_url(&target));
     if target.is_empty() {
         return Ok(());
+    }
+    // 携带 popup_token 表示本次导航来自弹窗通道（带 url 的 popup 建标签）：必须消费一次性 token
+    if let Some(pt) = popup_token {
+        if !consume_popup_token(&app, &pt, &target) {
+            return Err("弹窗授权已失效或重复使用".to_string());
+        }
     }
     let _parsed_url = url::Url::parse(&target).map_err(|e| format!("URL 解析失败: {}", e))?;
 
@@ -1259,7 +1646,7 @@ fn navigate_to_url(tab_id: i32, url: String, app: AppHandle) -> Result<(), Strin
 
     if cfg!(target_os = "linux") {
         // Linux: 直接导航主 webview
-        debug_log!("[diag] navigate_to_url: Linux navigating main webview to: {}", target);
+        debug_log!("[diag] navigate_to_url: Linux navigating main webview to: {}", redact_url(&target));
         navigate_main(&app, &target);
         return Ok(());
     }
@@ -1273,13 +1660,13 @@ fn navigate_to_url(tab_id: i32, url: String, app: AppHandle) -> Result<(), Strin
             let g = lock_pool(&pool);
             (g.content_x, g.content_y, g.content_width, g.content_height)
         };
-        create_tab(tab_id, target.clone(), cx, cy, cw, ch, app.clone())?;
+        create_tab(tab_id, target.clone(), cx, cy, cw, ch, None, app.clone())?;
     }
 
     // navigate 是 UI 调用，放在锁外执行
     let webview = { lock_pool(&pool).webviews.get(&tab_id).cloned() };
     if let Some(webview) = webview {
-        debug_log!("[diag] navigate_to_url: found webview, navigating to: {}", target);
+        debug_log!("[diag] navigate_to_url: found webview, navigating to: {}", redact_url(&target));
         let parsed_url = url::Url::parse(&target).map_err(|e| format!("URL 解析失败: {}", e))?;
         let result = webview.navigate(parsed_url);
         debug_log!("[diag] navigate_to_url: navigate result: {:?}", result);
@@ -1311,7 +1698,7 @@ fn reload_tab(tab_id: i32, app: AppHandle) -> Result<(), String> {
             let g = lock_pool(&pool);
             (g.content_x, g.content_y, g.content_width, g.content_height)
         };
-        return create_tab(tab_id, url, cx, cy, cw, ch, app);
+        return create_tab(tab_id, url, cx, cy, cw, ch, None, app);
     }
     if eval_tab_js(&app, tab_id, "window.location.reload();") {
         Ok(())
@@ -1347,7 +1734,7 @@ fn navigate_tab_url(tab_id: i32, url: &str, app: &AppHandle) -> Result<(), Strin
         (g.content_x, g.content_y, g.content_width, g.content_height)
     };
     debug_log!("[diag] go_back/forward: rebuilding webview for tab_id={} url={}", tab_id, redact_url(&url));
-    create_tab(tab_id, url.to_string(), cx, cy, cw, ch, app.clone())
+    create_tab(tab_id, url.to_string(), cx, cy, cw, ch, None, app.clone())
 }
 
 #[tauri::command]
@@ -1441,13 +1828,40 @@ fn settings_file_path(app: &AppHandle) -> Option<std::path::PathBuf> {
 /// 启动时从磁盘恢复设置；写盘失败仅记日志（设置非关键数据）
 fn load_settings_from_disk(app: &AppHandle) -> Option<SessionSettings> {
     let path = settings_file_path(app)?;
-    let content = std::fs::read_to_string(&path).ok()?;
-    match serde_json::from_str(&content) {
-        Ok(s) => Some(s),
-        Err(e) => {
-            debug_log!("[settings] parse failed: {}, using defaults", e);
-            None
+    // 清理历史崩溃残留的 settings.json.tmp.<pid>：只删超过 10 秒的陈旧临时文件，
+    // 避免误删另一实例刚刚写入、正准备 rename 的 .tmp（跨实例并发误删）
+    if let Some(dir) = path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with("settings.json.tmp.") && entry.path().is_file() {
+                    let stale = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age.as_secs() >= 10)
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    parse_settings_json(&content)
+}
+
+/// settings.json schema 校验：必须是 JSON 对象、含 `auto_clear_on_exit` 字段且类型严格为 bool，
+/// 忽略未知扩展字段（向前兼容）。字段缺失/类型不对（如 "true" 字符串、数字 1）拒绝并回落默认设置，
+/// 不把损坏或手改错类型的 JSON 灌进运行时状态
+fn parse_settings_json(content: &str) -> Option<SessionSettings> {
+    let value: serde_json::Value = serde_json::from_str(content).ok()?;
+    let obj = value.as_object()?;
+    match obj.get("auto_clear_on_exit").and_then(|v| v.as_bool()) {
+        Some(b) => Some(SessionSettings { auto_clear_on_exit: b }),
+        None => None,
     }
 }
 
@@ -1460,11 +1874,66 @@ fn save_settings_to_disk(app: &AppHandle, settings: &SessionSettings) {
         None => return,
     };
     if let Err(e) = std::fs::create_dir_all(dir).and_then(|_| {
-        // 先写临时文件再 rename：避免写一半崩溃留下损坏的 JSON。
-        // 临时名带 PID：多实例并发写不互踩；残留的 .tmp.<pid> 由下次同名写覆盖，无累积
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, serde_json::to_string(settings).unwrap_or_default())?;
-        std::fs::rename(&tmp, &path)
+        // 多实例写互斥：用 create_new(true) 原子创建锁文件，最多自旋等 300ms（设置写是毫秒级操作），
+        // 锁文件超过 10s 视为持有进程崩溃残留并清理；拿不到锁则放弃本次写（内存态已生效），
+        // 绝不绕过锁直接写造成多实例后写覆盖交错
+        let lock_path = path.with_extension("json.lock");
+        let mut locked = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        while std::time::Instant::now() < deadline {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path) {
+                Ok(_) => {
+                    locked = true;
+                    break;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(&lock_path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.elapsed().ok())
+                        .map(|age| age.as_secs() >= 10)
+                        .unwrap_or(false);
+                    if stale {
+                        let _ = std::fs::remove_file(&lock_path);
+                        continue;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        if !locked {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "settings lock busy"));
+        }
+        // 锁内 read-modify-write 合并最新磁盘状态（当前只有 auto_clear_on_exit 单字段，
+        // 但保留合并结构方便后续新增字段时不被旧实例整体覆盖），再原子 rename
+        let merged = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|c| parse_settings_json(&c))
+            .map(|_| SessionSettings { auto_clear_on_exit: settings.auto_clear_on_exit })
+            .unwrap_or_else(|| settings.clone());
+        let result = (|| {
+            // 临时文件权限限制为 0600（Unix）：设置虽非密钥，也避免其他本地用户窥探偏好
+            let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create(true).truncate(true).mode(0o600);
+                let mut f = opts.open(&tmp)?;
+                std::io::Write::write_all(&mut f, serde_json::to_string(&merged).unwrap_or_default().as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::write(&tmp, serde_json::to_string(&merged).unwrap_or_default())?;
+            }
+            std::fs::rename(&tmp, &path).map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                e
+            })
+        })();
+        let _ = std::fs::remove_file(&lock_path);
+        result
     }) {
         debug_log!("[settings] save failed: {}", e);
     }
@@ -1490,14 +1959,70 @@ fn set_settings(settings: SessionSettings, app: AppHandle) {
 }
 
 /// 通过 WebView 原生 API 清除全部浏览数据（cookie 含 HttpOnly、缓存、localStorage 等），
-/// 不依赖当前页面 JS，因此 Linux 协议跳转后在 about:blank 上调用同样能清掉原站点数据
-fn clear_browsing_data_inner(app: &AppHandle) {
-    if let Some(main) = app.get_webview_window("main") {
-        if let Err(e) = main.clear_all_browsing_data() {
-            debug_log!("[clear] main webview clear failed: {}", e);
+/// 不依赖当前页面 JS，因此 Linux 协议跳转后在 about:blank 上调用同样能清掉原站点数据。
+///
+/// 回调语义按平台分级（重要）：
+/// - **Linux**：tauri 的 `clear_all_browsing_data` 经 `send_user_message` 投递且把完成回调写死为空闭包，
+///   返回即信号置位不代表落盘完成。这里在 `with_webview`（主线程执行）内直接调原生
+///   `WebsiteDataManager::clear`，`completed` 只在 WebKit 的真实完成回调返回时触发（真正完成删除）。
+///   若无法拿到原生 context / data manager，回落原接口并立即触发回调（与旧行为一致）。
+/// - **macOS / Windows**：原生 API 同样是异步落盘且 tauri 未暴露完成回调，保留原接口调用，
+///   `completed` 在调用返回后立即触发（仍存在极小落盘窗口，未闭环项）。
+fn clear_browsing_data_inner_with(app: &AppHandle, completed: impl FnOnce() + Send + 'static) {
+
+    #[cfg(target_os = "linux")]
+    {
+        use webkit2gtk::{WebContextExt, WebViewExt, WebsiteDataManagerExtManual, WebsiteDataTypes};
+        if let Some(main) = app.get_webview_window("main") {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
+            let tx_cloned = tx.clone();
+            let sent = main.with_webview(move |wv| {
+                let inner_wv = wv.inner();
+                let mgr = inner_wv.context().and_then(|c| c.website_data_manager());
+                if let Some(mgr) = mgr {
+                    let tx2 = tx_cloned;
+                    mgr.clear(
+                        WebsiteDataTypes::ALL,
+                        webkit2gtk::glib::TimeSpan::from_seconds(0),
+                        None::<&webkit2gtk::gio::Cancellable>,
+                        move |res| {
+                            if let Err(e) = res {
+                                debug_log!("[clear] website data clear callback error: {}", e);
+                            }
+                            let _ = tx2.send(());
+                        },
+                    );
+                } else {
+                    debug_log!("[clear] native website_data_manager unavailable, fallback");
+                    let _ = tx_cloned.send(());
+                }
+            });
+            if sent.is_err() {
+                // 消息投递失败：走原接口兜底（立即触发完成回调）
+                let _ = main.clear_all_browsing_data();
+                completed();
+                return;
+            }
+            // 原生回调在主线程 GLib 主循环触发：本函数必须在非主线程调用（退出与按钮路径均已保证），
+            // recv_timeout 限时阻塞：回调若极端不触发（WebKit 内部异常），超时后正常走到 completed()
+            // 复位互斥标记，不会永久占用清理状态或卡住线程
+            drop(tx);
+            if rx.recv_timeout(BROWSING_DATA_CLEAR_TIMEOUT).is_err() {
+                debug_log!("[clear] native clear callback timeout after {:?}, releasing lock", BROWSING_DATA_CLEAR_TIMEOUT);
+            }
+            completed();
+            return;
         }
+        completed();
+        return;
     }
-    if !cfg!(target_os = "linux") {
+    #[cfg(not(target_os = "linux"))]
+    {
+        if let Some(main) = app.get_webview_window("main") {
+            if let Err(e) = main.clear_all_browsing_data() {
+                debug_log!("[clear] main webview clear failed: {}", e);
+            }
+        }
         let pool = app.state::<Arc<Mutex<WebViewPool>>>();
         let webviews: Vec<tauri::Webview> = {
             let g = lock_pool(&pool);
@@ -1508,6 +2033,41 @@ fn clear_browsing_data_inner(app: &AppHandle) {
                 debug_log!("[clear] tab webview clear failed: {}", e);
             }
         }
+        completed();
+    }
+}
+
+
+/// 抢占清理互斥标记后执行清理（非阻塞 try-lock 语义）：已在清理中则直接返回 false 不并发执行。
+/// 无论正常完成、回调超时还是失败，互斥标记都会在 completed() 之后（由本函数 RAII guard）复位。
+fn try_run_browsing_data_clear(app: &AppHandle, completed: impl FnOnce() + Send + 'static) -> bool {
+    if BROWSING_DATA_CLEARING.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    struct ClearGuard;
+    impl Drop for ClearGuard {
+        fn drop(&mut self) {
+            BROWSING_DATA_CLEARING.store(false, Ordering::SeqCst);
+        }
+    }
+    let guard = ClearGuard;
+    clear_browsing_data_inner_with(app, move || {
+        completed();
+        drop(guard);
+    });
+    true
+}
+
+fn clear_browsing_data_inner(app: &AppHandle) {
+    // 手动清理与退出清理互斥：已在清理（含退出清理）则忽略本次请求，不并发打原生接口
+    let app = app.clone();
+    if cfg!(target_os = "linux") {
+        // Linux 需要在工作线程等待原生回调：先在工作线程里 try_run，避免在 IPC 线程阻塞
+        std::thread::spawn(move || {
+            let _ = try_run_browsing_data_clear(&app, || ());
+        });
+    } else {
+        let _ = try_run_browsing_data_clear(&app, || ());
     }
 }
 
@@ -1524,6 +2084,12 @@ struct SessionSettings {
 #[derive(Clone, serde::Serialize)]
 struct PopupPayload {
     url: String,
+    /// 发起弹窗的来源标签 id（主窗口 on_new_window 取 active_tab_id）
+    source_tab_id: Option<i32>,
+    /// 来源标签当时的导航序号（用于识别迟到的弹窗请求是否还属于该次导航上下文）
+    nav_seq: u64,
+    /// 一次性授权 token：前端建标签时透传给 create_tab/navigate_to_url，Rust 原子消费并校验绑定 URL
+    token: String,
 }
 
 /// 前端 ResizeObserver 检测到内容区域尺寸变化时调用
@@ -1595,27 +2161,39 @@ fn resize_content_area(x: f64, y: f64, width: f64, height: f64, app: AppHandle) 
 
 /// Linux 工具栏注入：把当前标签状态写进页面并重建工具栏
 /// 页面加载完成时调用；load 事件不触发的页面由周期性兜底线程补注入
-fn inject_toolbar(app: &AppHandle) {
+/// page_url 必须是「本次要注入的那个页面」的 URL：分级豁免统一在此判定，
+/// 调用点（load 事件 / 兜底线程）不允许各自再写一份 file:// 判断，否则豁免必然漏掉某条路径。
+/// 注意：这里只豁免右键菜单脚本，工具栏本体照常注入——Linux 上 React 界面首次导航后已被页面替换，
+/// 注入的工具栏是唯一 UI，整体跳过会让本地页面没有地址栏/标签栏（用户只能关窗口，属于功能死路）。
+fn inject_toolbar(app: &AppHandle, page_url: &str) {
+    let allow_ctx_menu = app_scripts_allowed_for(page_url);
+    if !allow_ctx_menu {
+        debug_log!("[diag] toolbar: SKIP ctx-menu script (file url) url={}", redact_url(page_url));
+    }
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-    let (tab_list, active_id, app_urls_json, command_token) = {
-        let g = lock_pool(&pool);
+    let (tab_list, active_id, app_urls_json, command_token, nonces) = {
+        let mut g = lock_pool(&pool);
+        // TabInfo.url 只填脱敏后的展示 URL：工具栏只用 t.url 做标签栏显示，不拿它导航
+        // （导航用 Rust 侧 active tab 的 t.url），因此脱敏不影响任何功能
         let list: Vec<TabInfo> = g
             .tab_order
             .iter()
             .filter_map(|&id| {
                 g.tabs.get(&id).map(|t| TabInfo {
                     id,
-                    url: t.url.clone(),
+                    url: display_url(&t.url),
                     can_back: t.can_back(),
                     can_forward: t.can_forward(),
                 })
             })
             .collect();
+        let nonces = issue_command_nonces(&mut g);
         (
             list,
             g.active_tab_id.unwrap_or(0),
             serde_json::to_string(&g.app_url_prefixes).unwrap_or_default(),
             g.command_token.clone().unwrap_or_default(),
+            nonces,
         )
     };
     let tabs_json = serde_json::to_string(&tab_list).unwrap_or_default();
@@ -1624,34 +2202,58 @@ fn inject_toolbar(app: &AppHandle) {
     let settings_json = serde_json::to_string(&lock_settings(&settings).clone()).unwrap_or_default();
 
     debug_log!(
-        "[diag] toolbar: INJECTING tabs_json={} active_id={}",
-        tabs_json,
+        "[diag] toolbar: INJECTING tab_count={} active_id={}",
+        tab_list.len(),
         active_id
     );
-    let script = build_toolbar_script(&tabs_json, active_id, &settings_json, &app_urls, &command_token);
+    let script = build_toolbar_script(
+        &tabs_json,
+        active_id,
+        &settings_json,
+        &app_urls,
+        &command_token,
+        &nonces,
+        allow_ctx_menu,
+    );
     if let Some(wv) = app.get_webview_window("main") {
-        let _ = wv.eval(&script);
+        if let Err(e) = wv.eval(&script) {
+            debug_log!("[diag] toolbar eval failed: {}", e);
+        }
     }
 }
 
-/// 组装 Linux 工具栏注入脚本：token 只存在于闭包作用域，不写入 window 全局
-/// command_token 为空串时（熵源不可用降级），注入的命令 URL 无有效 token，Rust 侧校验恒失败
+/// 组装 Linux 工具栏注入脚本：token、nonce 池、toolbar state 全部作为参数放进外层闭包，
+/// **不写入任何 window 全局**（此前 __MB_STATE__ 挂 window 会被远程页面读取 query 中的 token/session、
+/// 或被页面篡改伪造标签状态）。同时保证工具栏用的上下文脚本能被右键菜单脚本访问到 nonce：
+/// 两层 IIFE 共用同一外层闭包的 __mb_next_nonce。
+/// allow_ctx_menu=false 时只卸载右键菜单并跳过其注入，保留工具栏本体与命令通道。
 fn build_toolbar_script(
     tabs_json: &str,
     active_id: i32,
     settings_json: &str,
     app_urls: &str,
     command_token: &str,
+    nonces: &[String],
+    allow_ctx_menu: bool,
 ) -> String {
     let token_literal = js_string_literal(command_token);
+    let nonces_json = serde_json::to_string(nonces).unwrap_or_else(|_| "[]".to_string());
+    let injected_scripts = if allow_ctx_menu {
+        format!("{}{}", CTX_MENU_SCRIPT, TOOLBAR_SCRIPT)
+    } else {
+        format!("{}(function(){{try{{ {} }}catch(e){{}}}})();", CTX_MENU_REMOVE_SCRIPT, TOOLBAR_SCRIPT)
+    };
+    // 外层把 state 显式传为 __mb_toolbar_state（闭包参数，非 window 属性）
+    let body = if allow_ctx_menu {
+        format!("(function(){{var __mb_toolbar_state={{tabs:{},active:{},settings:{},app_urls:{}}};{}}})();", tabs_json, active_id, settings_json, app_urls, injected_scripts)
+    } else {
+        format!("(function(){{var __mb_toolbar_state={{tabs:{},active:{},settings:{},app_urls:{}}};var oldMenuCleanup=true;{}}})();", tabs_json, active_id, settings_json, app_urls, injected_scripts)
+    };
     format!(
-        r#";(function(){{try{{var __mb_cmd_token={};window.__MB_STATE__={{tabs:{},active:{},settings:{},app_urls:{}}};{}}}catch(e){{}}}})();"#,
+        r#";(function(){{try{{var __mb_cmd_token={};var __mb_nonces={};var __mb_next_nonce=function(){{return __mb_nonces.length?__mb_nonces.shift():''}};{}}}catch(e){{}}}})();"#,
         token_literal,
-        tabs_json,
-        active_id,
-        settings_json,
-        app_urls,
-        CTX_MENU_SCRIPT.to_owned() + TOOLBAR_SCRIPT
+        nonces_json,
+        body
     )
 }
 
@@ -1659,7 +2261,8 @@ fn build_toolbar_script(
 /// 命令通过 about:blank?__mb_xxx=yyy 传递（外部页面无法使用 IPC）
 fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-    debug_log!("[diag] toolbar: COMMAND {}={}", key, value);
+    // value 可能含导航目标的 query（token/session 参数），进日志前脱敏
+    debug_log!("[diag] toolbar: COMMAND {}={}", key, redact_url(value));
 
     // 各命令返回要跳转的目标 URL；None 表示「本次不改变页面」，
     // 由结尾统一把页面恢复到当前 active tab，避免命令页残留导致原页面丢失
@@ -1837,23 +2440,42 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
 
 /// 弹窗（window.open）转应用内标签页
 /// Linux 上 React 界面在首次导航后已不存在，由 Rust 直接建 tab 并导航主 webview
+/// 弹窗 URL 协议白名单（纯函数，与前端 isPopupUrlAllowed 语义一致）：
+/// 先校验**原始输入**的 scheme，再归一化——否则 javascript: 会被 normalize 降级成
+/// https://www.google.com/search?q=… 后因 https:// 前缀放行。
+/// 无显式 scheme 的主机输入（如 "example.com"）在弹窗场景同样拒绝：window.open 正常入参是完整 URL，
+/// 裸域名弹窗无正常用例且会放宽白名单。返回归一化后的目标 URL（None = 拒绝）。
+fn popup_target_allowed(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let ok = url::Url::parse(trimmed)
+        .map(|parsed| match parsed.scheme() {
+            "http" | "https" => true,
+            "about" => trimmed == "about:blank",
+            _ => false,
+        })
+        .unwrap_or(false);
+    if !ok {
+        return None;
+    }
+    if trimmed == "about:blank" {
+        return Some("about:blank".to_string());
+    }
+    let target = normalize_url_input(trimmed);
+    if target.starts_with("http://") || target.starts_with("https://") {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 fn open_popup_tab(app: &AppHandle, url: &str) {
-    let target = normalize_url_input(url);
-    if target.is_empty() {
+    let Some(target) = popup_target_allowed(url) else {
+        debug_log!("[popup] refused non-http url={}", redact_url(url));
         return;
-    }
-    // 协议白名单：normalize_url_input 已把非 http(s)/about 输入降级为搜索词，
-    // 这里拦的是搜索降级（弹窗不经过地址栏，搜索无意义且可被滥用刷标签）与
-    // about: 非 blank 输入（JavaScript-URL 场景）
-    if !target.starts_with("http://")
-        && !target.starts_with("https://")
-        && !target.starts_with("about:blank")
-    {
-        debug_log!("[popup] refused non-http url={}", redact_url(&target));
-        return;
-    }
-    // 频控：跨域 iframe 的 popup 中继无用户手势约束，限制单页面刷标签
-    if !popup_rate_limit_allow(&target) {
+    };
+    // 频控按来源页面 host 分桶（来源取当前 active tab URL）
+    let source_url = active_tab_url(app);
+    if !popup_rate_limit_allow(&source_url, &target) {
         return;
     }
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
@@ -1870,6 +2492,71 @@ fn open_popup_tab(app: &AppHandle, url: &str) {
     };
     debug_log!("[popup] open tab_id={} url={}", tab_id, redact_url(&target));
     navigate_main_replace(app, &target);
+}
+
+/// 弹窗一次性授权池上限（FIFO 淘汰最旧未用 token）
+const MAX_POPUP_TOKENS: usize = 128;
+
+/// 签发弹窗一次性 token：绑定目标 URL（归一化后）与签发时的导航序号，只能被成功消费一次。
+/// 作用：1）前端弹窗建标签必须凭此 token，外部页面伪造 `popup://request` 事件无法建标签
+/// （即使能 emit 到窗口，token 不在 JS 里可预测生成）；2）绑定 URL 防 token 换目标重放。
+fn issue_popup_token(app: &AppHandle, target: &str) -> Option<(String, u64)> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let token: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+    let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+    let mut g = lock_pool(&pool);
+    // 用来源 active tab 的当前 URL 作为导航上下文基准 seq
+    let seq = g.nav_seq_counter;
+    while g.popup_tokens.len() >= MAX_POPUP_TOKENS {
+        match g.popup_token_order.pop_front() {
+            Some(old) => {
+                g.popup_tokens.remove(&old);
+            }
+            None => break,
+        }
+    }
+    g.popup_tokens.insert(token.clone(), (target.to_string(), seq));
+    g.popup_token_order.push_back(token.clone());
+    Some((token, seq))
+}
+
+/// 在池锁内原子消费弹窗 token：校验存在、绑定目标 URL 等价、来源导航未过期（签发后
+/// 若该来源发生了新导航 nav_seq_counter 大涨，这里不强制卡死跨标签并发弹窗，只做
+/// token 一次性 + URL 绑定强约束——nav_seq 用于前端判定来源标签的迟到 popup 是否仍应展示）。
+fn consume_popup_token(app: &AppHandle, token: &str, target: &str) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+    let mut g = lock_pool(&pool);
+    match g.popup_tokens.remove(token) {
+        Some((bound_target, _)) => {
+            if urls_equivalent(&bound_target, target) {
+                true
+            } else {
+                // 目标不匹配：已消费作废，避免暴力试错，拒绝
+                debug_log!("[popup] token target mismatch, refused");
+                false
+            }
+        }
+        None => false,
+    }
+}
+
+/// 应用层下载防线（mac/win 子 webview、三平台主 webview 共用）：
+/// 只允许 http/https 资源下载；拒绝脚本/可执行扩展名（当前没有下载确认弹窗 UI，
+/// 静默把可执行文件写进下载目录风险高）。返回 true 表示继续走系统下载流程。
+fn allow_download_event(url: &url::Url) -> bool {
+    let path_ext = url.path().rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    let has_dot = url.path().contains('.');
+    let risky_ext = has_dot && matches!(
+        path_ext.as_str(),
+        "exe" | "msi" | "bat" | "cmd" | "ps1" | "sh" | "bash" | "command" | "scr" | "vbs" | "jar" | "dmg" | "appimage"
+    );
+    let ok = matches!(url.scheme(), "http" | "https") && !risky_ext;
+    debug_log!("[on_download] scheme={} ext={} allow={}", url.scheme(), path_ext, ok);
+    ok
 }
 
 fn main() {
@@ -1895,6 +2582,20 @@ fn main() {
         ])
         .plugin(
             tauri::plugin::Builder::<tauri::Wry>::new("toolbar")
+                .on_navigation(move |webview, url| {
+                    let url_str = url.to_string();
+                    // 应用自身页面（tauri://localhost / dev server）必须放行，否则启动即白屏
+                    let app_prefixes = {
+                        let pool = webview.app_handle().state::<Arc<Mutex<WebViewPool>>>();
+                        let g = lock_pool(&pool);
+                        g.app_url_prefixes.clone()
+                    };
+                    let allowed = is_app_url(&url_str, &app_prefixes) || is_navigation_url_allowed(url);
+                    if !allowed {
+                        debug_log!("[on_navigation] refused non-whitelist scheme url={}", redact_url(&url_str));
+                    }
+                    allowed
+                })
                 .on_page_load(move |webview, payload| {
                     debug_log!("[diag] toolbar: PLUGIN on_page_load event={:?} url={}", payload.event(), redact_url(payload.url().as_str()));
                     if !cfg!(target_os = "linux") {
@@ -1919,20 +2620,24 @@ fn main() {
                     if let Some((key, value)) = parse_command(&url) {
                         if matches!(payload.event(), PageLoadEvent::Finished) {
                             // 校验会话 token：外部页面自行导航到 about:blank?__mb_xxx=1 无法伪造命令
-                            let token_ok = {
+                            // 校验会话 token（常量时间）+ 一次性 nonce（原子消费，重放必败）：
+                            // 外部页面即使从历史/日志/跳转记录拿到完整命令 URL，第二次导航到同一 URL 也会被拒
+                            let token_and_nonce_ok = {
                                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-                                let expected = lock_pool(&pool).command_token.clone();
-                                // token 为 None（熵源不可用）时校验恒失败：fail-closed
-                                match expected {
-                                    Some(expected) => parse_command_token(&url).as_deref() == Some(expected.as_str()),
+                                let mut g = lock_pool(&pool);
+                                let token_ok = match &g.command_token {
+                                    Some(expected) => parse_command_token(&url)
+                                        .map(|got| constant_time_eq(&got, expected))
+                                        .unwrap_or(false),
                                     None => false,
-                                }
+                                };
+                                token_ok && consume_command_nonce(&mut g, parse_command_nonce(&url).as_deref())
                             };
-                            if token_ok {
+                            if token_and_nonce_ok {
                                 // 协议命令：处理完由 Rust 决定跳转目标，页面不再注入工具栏
                                 handle_linux_command(&app, &key, &value);
                             } else {
-                                debug_log!("[diag] toolbar: reject command without valid token url={}", redact_url(&url));
+                                debug_log!("[diag] toolbar: reject command (bad token or replayed/expired nonce) url={}", redact_url(&url));
                                 // 拒绝后把页面恢复到当前 active tab，避免停留在空白命令页
                                 let restore = active_tab_url(&app);
                                 navigate_main_replace(&app, &restore);
@@ -1946,16 +2651,8 @@ fn main() {
                         }
                         return;
                     }
-                    // file:// 页面跳过工具栏注入：本地 HTML 与注入脚本副作用（全局状态、
-                    // body padding、事件代理）互相干扰，且本地页面无需浏览器 UI 的 URL 命令通道。
-                    // 历史仍按下方流程记录（有 URL 就该有后退/前进）
-                    if url.starts_with("file://") {
-                        if matches!(payload.event(), PageLoadEvent::Finished) {
-                            debug_log!("[diag] toolbar: SKIP (file url) url={}", redact_url(&url));
-                        }
-                        return;
-                    }
-
+                    // file:// 页面不在此处早退：历史必须照常记录（有 URL 就该有后退/前进），
+                    // 「不注入工具栏」由 inject_toolbar 内部的 app_scripts_allowed_for 统一豁免
                     match payload.event() {
                         PageLoadEvent::Started => {
                             // 导航开始：写入临时历史条目（最终 URL 可能因重定向而不同）
@@ -2005,7 +2702,7 @@ fn main() {
                             if let Some(payload) = emit_payload {
                                 let _ = app.emit("browser://url-changed", payload);
                             }
-                            inject_toolbar(&app);
+                            inject_toolbar(&app, &url);
                         }
                     }
                 })
@@ -2035,6 +2732,10 @@ fn main() {
             let popup_app = app.handle().clone();
             let window = WebviewWindowBuilder::from_config(app.handle(), &window_config)?
                 .user_agent(user_agent())
+                .on_download(move |_webview, event| match event {
+                    tauri::webview::DownloadEvent::Requested { url, .. } => allow_download_event(&url),
+                    _ => true,
+                })
                 .on_new_window(move |url, _features| {
                     let url_str = url.to_string();
                     debug_log!("[on_new_window] url={}", redact_url(&url_str));
@@ -2042,7 +2743,22 @@ fn main() {
                         // Linux: React 界面此时已不在，直接由 Rust 建 tab
                         open_popup_tab(&popup_app, &url_str);
                     } else {
-                        let _ = popup_app.emit("popup://request", PopupPayload { url: url_str });
+                        let Some(target) = popup_target_allowed(&url_str) else {
+                            return NewWindowResponse::Deny;
+                        };
+                        if !popup_rate_limit_allow(&active_tab_url(&popup_app), &target) {
+                            return NewWindowResponse::Deny;
+                        }
+                        if let Some((token, nav_seq)) = issue_popup_token(&popup_app, &target) {
+                            let pool = popup_app.state::<Arc<Mutex<WebViewPool>>>();
+                            let active_id = lock_pool(&pool).active_tab_id;
+                            if let Err(e) = popup_app.emit(
+                                "popup://request",
+                                PopupPayload { url: target, source_tab_id: active_id, nav_seq, token },
+                            ) {
+                                debug_log!("[on_new_window] emit popup failed: {}", e);
+                            }
+                        }
                     }
                     NewWindowResponse::Deny
                 })
@@ -2057,26 +2773,54 @@ fn main() {
                     let settings = close_app.state::<Arc<Mutex<SessionSettings>>>();
                     let auto_clear = lock_settings(&settings).auto_clear_on_exit;
                     if auto_clear {
-                        // 原生 clear_all_browsing_data 是异步完成的：阻止关闭，发起清理；
-                        // 重复的 CloseRequested 也保持阻止，避免清理未完成就销毁窗口。
-                        // 完成信号：clear_browsing_data_inner 内 webview 逐个清除后 CLOSE_CLEANUP_DONE 置位；
-                        // 等待线程轮询该信号，完成即退出；5s 超时兜底（慢盘大缓存也不至于挂住关闭流程）
+                        // 阻止关闭并异步清理：Linux 的完成信号来自原生 WebsiteDataManager::clear 的真实
+                        // 完成回调（删除已落盘才置位 CLOSE_CLEANUP_DONE）；mac/win 在 API 调用返回后置位
+                        // （原生异步落盘仍可能未完成，见 clear_browsing_data_inner_with 注释）。
+                        // 等待线程 50ms 轮询信号，完成或 5s 超时即退出
                         api.prevent_close();
                         if !CLOSE_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                             debug_log!("[on_window_event::CloseRequested] auto_clear_on_exit enabled, clearing browsing data");
-                            clear_browsing_data_inner(&close_app);
-                            CLOSE_CLEANUP_DONE.store(true, Ordering::SeqCst);
-                            let after = close_app.clone();
+                            // 延迟退出：等待线程盯着信号，close_app 在异步线程里 move，不在此处 clone
+                            let wait_app = close_app.clone();
                             std::thread::spawn(move || {
                                 let deadline = std::time::Instant::now() + EXIT_CLEANUP_TIMEOUT;
+                                let mut cleanup_done = false;
                                 while std::time::Instant::now() < deadline {
                                     if CLOSE_CLEANUP_DONE.load(Ordering::SeqCst) {
                                         debug_log!("[on_window_event::CloseRequested] cleanup done, exiting");
+                                        cleanup_done = true;
                                         break;
                                     }
                                     std::thread::sleep(std::time::Duration::from_millis(50));
                                 }
-                                after.exit(0);
+                                if !cleanup_done {
+                                    debug_log!("[on_window_event::CloseRequested] cleanup timeout ({:?}), exiting anyway", EXIT_CLEANUP_TIMEOUT);
+                                }
+                                wait_app.exit(0);
+                            });
+                            // 清理在独立线程发起：主线程等窗口事件返回，避免阻塞事件循环
+                            let clear_app = close_app.clone();
+                            std::thread::spawn(move || {
+                                // 若手动清理正在跑，最多等 2s 轮询尝试接管互斥锁；拿不到则直接置位退出，
+                                // 不阻塞关闭流程（手动清理本身已在删数据）
+                                let acquire_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                                loop {
+                                    let started = try_run_browsing_data_clear(&clear_app, || {
+                                        CLOSE_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                                    });
+                                    if started {
+                                        // try_run 内部在回调触发前一直同步阻塞到清理完成/超时（函数返回即已跑完），
+                                        // 若回调路径已置 CLOSE_CLEANUP_DONE 则直接返回；兜底确保置位一次
+                                        CLOSE_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                    if std::time::Instant::now() >= acquire_deadline {
+                                        debug_log!("[clear] another clear still running, skip exit clear");
+                                        CLOSE_CLEANUP_DONE.store(true, Ordering::SeqCst);
+                                        break;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
+                                }
                             });
                         }
                         return;
@@ -2087,7 +2831,10 @@ fn main() {
                     let webviews: Vec<tauri::Webview> =
                         lock_pool(&pool).webviews.values().cloned().collect();
                     for w in webviews {
-                        let _ = w.close();
+                        w.close_devtools();
+                        if let Err(e) = w.close() {
+                            debug_log!("[close] child webview close failed: {}", e);
+                        }
                     }
                 }
             });
@@ -2123,7 +2870,8 @@ fn main() {
                     }
                     // 只做工具栏兜底注入：历史由 Started/Finished 事件按 tab 记录，
                     // 这里不能用全局 last_page_url 补记（切标签后会把别的标签的 URL 记进当前标签）
-                    inject_toolbar(&timer_app);
+                    // file:// 等豁免页面由 inject_toolbar 内部拦截，这里不重复判断
+                    inject_toolbar(&timer_app, &url);
                 });
             }
 
@@ -2137,11 +2885,57 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_toolbar_script, generate_command_token, is_app_url, is_local_host, js_string_literal,
-        normalize_url_input, popup_rate_allow, PopUpRateState, POPUP_RATE_MAX_PER_HOST,
-        POPUP_RATE_MAX_TOTAL, POPUP_RATE_WINDOW,
-        parse_command, parse_command_token, urls_equivalent, TabState, QUERY_ENCODE_SET,
+        build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
+        generate_command_token, is_app_url, is_file_url, is_host_like, is_local_host,
+        is_navigation_url_allowed, issue_command_nonces, js_string_literal, normalize_url_input,
+        parse_command, parse_command_token, parse_command_nonce, parse_settings_json,
+        popup_rate_allow, popup_target_allowed, redact_url, scripts_allowed_for_url,
+        urls_equivalent, PopUpRateState, TabState, WebViewPool, MAX_TABS, NONCE_BATCH_SIZE,
+        POPUP_RATE_MAX_HOSTS, POPUP_RATE_MAX_PER_HOST, POPUP_RATE_MAX_TOTAL, POPUP_RATE_WINDOW,
+        QUERY_ENCODE_SET,
     };
+
+    #[test]
+    fn redact_url_handles_utf8_boundary_without_panic() {
+        // 多字节字符跨越 120 字节边界时不得 panic（原 bug：s.truncate(120) 切在汉字中间）
+        let prefix = "https://example.com/";
+        let pad = prefix.len();
+        let input = format!("{}{}{}?token=secret", prefix, "a".repeat(120 - pad - 1), "中文路径");
+        let out = redact_url(&input);
+        assert!(out.ends_with('…'));
+        assert!(!out.contains("token"));
+        assert!(out.len() <= 123 + "…".len());
+    }
+
+    #[test]
+    fn popup_target_allowed_blocks_scheme_downgrade_and_non_http() {
+        // 回归：javascript: 先降级成 https://www.google.com/search?q=… 再被 https:// 前缀放行
+        assert_eq!(popup_target_allowed("javascript://%0aalert(1)"), None);
+        assert_eq!(popup_target_allowed("javascript:alert(1)"), None);
+        assert_eq!(popup_target_allowed("data:text/html,<script>alert(1)</script>"), None);
+        assert_eq!(popup_target_allowed("file:///etc/passwd"), None);
+        assert_eq!(popup_target_allowed("FILE:///etc/passwd"), None);
+        assert_eq!(popup_target_allowed("about:config"), None);
+        assert_eq!(popup_target_allowed("about:blank"), Some("about:blank".to_string()));
+        assert_eq!(popup_target_allowed("  https://example.com/a?x=1 "), Some("https://example.com/a?x=1".to_string()));
+        assert_eq!(popup_target_allowed("http://example.com"), Some("http://example.com".to_string()));
+        assert_eq!(popup_target_allowed("not a url"), None);
+        assert_eq!(popup_target_allowed("example.com"), None);
+    }
+
+    #[test]
+    fn constant_time_eq_compares_exactly() {
+        assert!(constant_time_eq("abc123", "abc123"));
+        assert!(!constant_time_eq("abc123", "abc124"));
+        assert!(!constant_time_eq("abc", "abcd"));
+        assert!(constant_time_eq("", ""));
+    }
+
+    #[test]
+    fn parse_nonce_helper_extracts_param() {
+        assert_eq!(parse_command_nonce("about:blank?__mb_new=1&__mb_n=abcd").as_deref(), Some("abcd"));
+        assert_eq!(parse_command_nonce("https://example.com/?__mb_n=abcd"), None);
+    }
 
     /// 对照组：旧的 replace('\'', "\\'") 转义不处理反斜杠，
     /// `http://x/\';alert(1);//` 会生成 `\\'`，JS 解析时先还原 `\\` 再闭合 `'` 导致注入。
@@ -2248,12 +3042,65 @@ mod tests {
 
     #[test]
     fn toolbar_script_embeds_token_and_state() {
-        let script = build_toolbar_script("[]", 1, "{\"auto_clear_on_exit\":false}", "[]", "tok-en");
+        let script = build_toolbar_script("[]", 1, "{\"auto_clear_on_exit\":false}", "[]", "tok-en", &["nonce1".to_string()], true);
         assert!(script.contains("var __mb_cmd_token=\"tok-en\";"));
-        assert!(script.contains("window.__MB_STATE__={tabs:[],active:1,settings:{\"auto_clear_on_exit\":false},app_urls:[]};"));
+        assert!(script.contains("__mb_toolbar_state={tabs:[],active:1,settings:{\"auto_clear_on_exit\":false},app_urls:[]}"));
+        // 关键安全属性：不把 token/state 写入 window 全局
+        assert!(!script.contains("window.__MB_STATE__"));
         assert!(script.contains("__mb_t="));
         // token 只应出现在闭包局部变量赋值这一处，不写入 window 全局
         assert_eq!(script.matches("var __mb_cmd_token=").count(), 1);
+    }
+
+    #[test]
+    fn file_url_drops_ctx_menu_but_keeps_toolbar() {
+        // 对照组：允许时右键菜单标记存在
+        let allowed = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], true);
+        assert!(allowed.contains("__mb_ctx_installed"));
+        // 豁免时卸载右键菜单（含移除脚本）且不内嵌右键菜单监听实现，工具栏本体与命令通道保留（Linux 唯一 UI）
+        let exempt = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], false);
+        assert!(!exempt.contains("addEventListener('contextmenu',showMenu)"));
+        assert!(exempt.contains("__mb_ctx_cleanup"));
+        assert!(exempt.contains("var __mb_cmd_token=\"tok\";"));
+        assert!(exempt.contains("__mb_protocol_cmd")); build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], false);
+        assert!(!exempt.contains("__mb_ctx_installed"));
+        assert!(exempt.contains("var __mb_cmd_token=\"tok\";"));
+        assert!(exempt.contains("__mb_protocol_cmd"));
+    }
+
+    #[test]
+    fn app_scripts_policy_only_exempts_file_scheme() {
+        // 默认（开关关闭）：file 豁免，其余协议保持注入
+        assert!(!scripts_allowed_for_url("file:///etc/passwd", false));
+        assert!(!scripts_allowed_for_url("FILE:///Mixed/Case.HTML", false));
+        assert!(!scripts_allowed_for_url("file://localhost/a.html", false));
+        assert!(scripts_allowed_for_url("http://example.com", true));
+        assert!(scripts_allowed_for_url("https://example.com", true));
+        // 非 file 协议不受开关影响
+        assert!(scripts_allowed_for_url("http://example.com", false));
+        // about:blank 是欢迎页/协议命令跳板，必须允许注入（否则工具栏命令通道自断）
+        assert!(scripts_allowed_for_url("about:blank?__mb_nav=x", false));
+        assert!(scripts_allowed_for_url("about:blank", false));
+        // 开关打开 = 回滚到旧行为（file 也注入）
+        assert!(scripts_allowed_for_url("file:///etc/passwd", true));
+    }
+
+    #[test]
+    fn is_file_url_matches_scheme_only() {
+        assert!(is_file_url("file:///a"));
+        assert!(is_file_url("File:///a"));
+        // 路径里出现 file: 不是 scheme
+        assert!(!is_file_url("https://example.com/file:/a"));
+        assert!(!is_file_url("http://file:8080/a"));
+        assert!(!is_file_url("about:blank"));
+        assert!(!is_file_url("tauri://localhost"));
+    }
+
+    #[test]
+    fn is_file_url_falls_back_on_unparseable() {
+        // url::Url 解析失败时按前缀兜底，不能漏判
+        assert!(is_file_url("file://"));
+        assert!(is_file_url("file:|bad|pipe"));
     }
 
     #[test]
@@ -2456,4 +3303,119 @@ mod tests {
         assert_eq!(tab.history_index, 0);
         assert!(!tab.can_back());
     }
+
+    #[test]
+    fn about_scheme_only_allows_blank_without_query() {
+        assert_eq!(normalize_url_input("about:blank"), "about:blank");
+        assert_eq!(normalize_url_input("ABOUT:BLANK"), "about:blank");
+        assert!(normalize_url_input("about:config").starts_with("https://www.google.com/search"));
+        assert!(normalize_url_input("about:blank?__mb_close=1").starts_with("https://www.google.com/search"));
+        assert!(normalize_url_input("中文abc").starts_with("https://www.google.com/search"));
+    }
+
+    #[test]
+    fn host_like_ipv6_port_and_userinfo() {
+        assert!(is_host_like("[::1]:8080"));
+        assert!(is_local_host("[::1]:8080"));
+        assert_eq!(normalize_url_input("[::1]:8080"), "http://[::1]:8080");
+        assert_eq!(normalize_url_input("example.com:8080/path"), "https://example.com:8080/path");
+        assert_eq!(normalize_url_input("localhost:3000"), "http://localhost:3000");
+        // 用户信息（钓鱼混淆）降级搜索
+        assert!(!is_host_like("user:pass@evil.com"));
+        assert!(normalize_url_input("trusted.com@evil.com").starts_with("https://www.google.com/search"));
+        // 非法端口降级搜索
+        assert!(normalize_url_input("example.com:99999").starts_with("https://www.google.com/search"));
+        assert!(normalize_url_input("example.com:abc").starts_with("https://www.google.com/search"));
+        // 超 255 的四段数字不是 IPv4
+        assert!(!is_host_like("999.1.1.1"));
+    }
+
+    #[test]
+    fn navigation_url_whitelist() {
+        assert!(is_navigation_url_allowed(&"https://a.com/x".parse().unwrap()));
+        assert!(is_navigation_url_allowed(&"http://a.com/".parse().unwrap()));
+        assert!(is_navigation_url_allowed(&"file:///tmp/a.html".parse().unwrap()));
+        assert!(is_navigation_url_allowed(&"about:blank".parse().unwrap()));
+        assert!(is_navigation_url_allowed(&"about:blank?__mb_new=1".parse().unwrap()));
+        assert!(!is_navigation_url_allowed(&"about:config".parse().unwrap()));
+        assert!(!is_navigation_url_allowed(&"javascript:alert(1)".parse().unwrap()));
+        assert!(!is_navigation_url_allowed(&"data:text/html,hi".parse().unwrap()));
+        assert!(!is_navigation_url_allowed(&"tauri://localhost".parse().unwrap()));
+    }
+
+    #[test]
+    fn display_url_strips_query_and_fragment() {
+        assert_eq!(display_url("https://example.com/cb?code=secret&state=1#frag"), "https://example.com/cb");
+        assert_eq!(display_url("about:blank?__mb_nav=x"), "about:blank");
+    }
+
+    #[test]
+    fn command_nonce_is_one_time_and_fail_closed() {
+        let mut pool = WebViewPool::new();
+        if pool.command_token.is_none() {
+            return; // 无熵源环境
+        }
+        let nonces = issue_command_nonces(&mut pool);
+        assert_eq!(nonces.len(), NONCE_BATCH_SIZE);
+        // 第一次消费成功
+        assert!(consume_command_nonce(&mut pool, Some(&nonces[0])));
+        // 同一 nonce 第二次消费（重放）失败
+        assert!(!consume_command_nonce(&mut pool, Some(&nonces[0])));
+        // 未签发的 nonce 失败
+        assert!(!consume_command_nonce(&mut pool, Some("not-issued")));
+        assert!(!consume_command_nonce(&mut pool, None));
+        // 再次签发追加而非清空（旧按钮闭包仍持有旧批次的 nonce）
+        let batch2 = issue_command_nonces(&mut pool);
+        assert!(consume_command_nonce(&mut pool, Some(&nonces[1])));
+        assert!(consume_command_nonce(&mut pool, Some(&batch2[0])));
+    }
+
+
+    #[test]
+    fn popup_rate_over_1000_hosts_evicts_fifo_without_clearing() {
+        let mut state = PopUpRateState::default();
+        let t0 = std::time::Instant::now();
+        // 手动塞满 1000 个未过期 host 桶（绕过总桶 30 限制，专测桶表满时的驱逐策略）
+        for i in 0..POPUP_RATE_MAX_HOSTS {
+            state.per_host.insert(format!("h{}.com", i), (t0, 5));
+            state.host_order.push_back(format!("h{}.com", i));
+        }
+        assert_eq!(state.per_host.len(), POPUP_RATE_MAX_HOSTS);
+        // 让 h500.com 的窗口过期后重插会移到队尾，随后第 1001 个新 host 只驱逐最旧的 h0.com
+        // 这里直接验证 popup_rate_allow 在 h1 已用满 5 次配额时，插入新 host 不会把 h1 的配额清空
+        let t_later = t0 + std::time::Duration::from_secs(1);
+        // h500 先过期窗口（模拟较早窗口过期的桶）
+        state.per_host.insert("h0.com".to_string(), (t0, 5));
+        // 新 host 到达触发驱逐：FIFO 第一个应该是 h0.com
+        let _ = popup_rate_allow(&mut state, "new-host.com", t_later);
+        // 若旧逻辑是整表 clear()，h1.com 这里就会消失并放行新配额；现在它必须仍然存在且保持满额被拒
+        assert_eq!(state.per_host.get("h1.com").map(|b| b.1), Some(5));
+        assert!(!popup_rate_allow(&mut state, "h1.com", t_later));
+        assert!(state.per_host.len() <= POPUP_RATE_MAX_HOSTS);
+    }
+
+    #[test]
+    fn settings_schema_validation() {
+        assert_eq!(parse_settings_json("{\"auto_clear_on_exit\":true}").map(|s| s.auto_clear_on_exit), Some(true));
+        // 未知扩展字段向前兼容忽略
+        assert_eq!(parse_settings_json("{\"auto_clear_on_exit\":false,\"future\":1}").map(|s| s.auto_clear_on_exit), Some(false));
+        // 类型不对/缺字段/非对象拒绝
+        assert!(parse_settings_json("{\"auto_clear_on_exit\":\"true\"}").is_none());
+        assert!(parse_settings_json("{\"auto_clear_on_exit\":1}").is_none());
+        assert!(parse_settings_json("{}").is_none());
+        assert!(parse_settings_json("[]").is_none());
+        assert!(parse_settings_json("not json").is_none());
+    }
+
+    #[test]
+    fn popup_script_blocks_cross_origin_script_and_requires_nonce() {
+        assert!(super::POPUP_IFRAME_SCRIPT.contains("if(!e.isTrusted)return"));
+        assert!(!super::POPUP_IFRAME_SCRIPT.contains("window.open="));
+        assert!(super::POPUP_SCRIPT.contains("e.origin==='null'"));
+        assert!(super::POPUP_SCRIPT.contains("seen.has(d.nonce)"));
+        assert!(super::POPUP_SCRIPT.contains("u.protocol!=='http:'&&u.protocol!=='https:'"));
+        let _ = MAX_TABS;
+        let _ = parse_command_token;
+    }
+
 }

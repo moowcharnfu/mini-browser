@@ -34,3 +34,6 @@ chat/
 # 测试产物
 test-results/
 playwright-report/
+
+# Tauri 编译期自动生成的 ACL/权限 schema（构建时由 build.rs 重新生成）
+src-tauri/gen/

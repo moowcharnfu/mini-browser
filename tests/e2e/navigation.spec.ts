@@ -15,7 +15,7 @@ async function lastNavigate(page: import('@playwright/test').Page) {
 
 test.describe('地址栏导航', () => {
     test.beforeEach(async ({ page }) => {
-        await page.goto('/');
+        await page.goto('/', { waitUntil: 'domcontentloaded' });
         await expect(page.locator('[data-testid="address-bar"]')).toBeVisible();
     });
 

@@ -121,6 +121,22 @@ export function pickNextActiveTab(tabs: Tab[], closedId: number): Tab | undefine
 }
 
 /**
+ * 弹窗 URL 白名单：与 Rust 侧 open_popup_tab 的协议白名单保持一致。
+ * 页面 window.open 可无手势触发（滥用面），只放行 http/https/about:blank；
+ * file:// / javascript: / data: 等一律拒绝（弹出文件对话框或执行脚本不可控）。
+ * 输入先按原始 scheme 校验，再做归一化——否则 javascript: 会被降级成
+ * https://www.google.com/search?q=… 后因 https:// 前缀放行（同 Rust 侧教训）
+ */
+export function isPopupUrlAllowed(url: string): boolean {
+    const trimmed = url.trim();
+    if (trimmed === BLANK_URL) return true;
+    const schemeMatch = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(trimmed);
+    if (!schemeMatch) return false;
+    const scheme = schemeMatch[1].toLowerCase();
+    return scheme === 'http' || scheme === 'https';
+}
+
+/**
  * 日志脱敏：截断 URL 查询串与 fragment（常含 token/session），只保留 scheme+host+path
  * 与 Rust 侧 redact_url 语义一致；仅用于日志展示，不影响导航逻辑
  */

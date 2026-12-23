@@ -6,12 +6,12 @@ export default defineConfig({
   workers: 1,
   reporter: [['list']],
   use: {
-    baseURL: 'http://localhost:1421',
+    baseURL: 'http://127.0.0.1:1421',
     trace: 'retain-on-failure',
   },
   webServer: {
-    command: 'npm run build && npm run preview',
-    url: 'http://localhost:1421',
+    command: './node_modules/.bin/vite preview --host 127.0.0.1 --port 1421 --strictPort',
+    url: 'http://127.0.0.1:1421',
     reuseExistingServer: false,
     timeout: 120000,
   },
