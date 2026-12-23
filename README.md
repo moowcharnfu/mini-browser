@@ -13,7 +13,7 @@
 ### 安装依赖
 
 ```bash
-npm install
+npm ci      # CI 与干净环境推荐（严格按 package-lock.json 安装）；日常也可用 npm install
 ```
 
 ## 开发
@@ -34,7 +34,7 @@ npm run tauri dev
 npm run dev
 ```
 
-用于单独调试 React UI 布局。
+用于单独调试 React UI 布局。非生产构建（`npm run dev`）且浏览器中没有 `__TAURI_INTERNALS__` 时，`main.tsx` 会自动动态加载 `src/utils/browserShim.ts`（IPC 垫片），`window.__mbCalls` 记录调用参数供调试断言。生产构建不加载该垫片。
 
 ## 构建
 
@@ -55,9 +55,10 @@ cargo build --release --manifest-path src-tauri/Cargo.toml
 ## 测试
 
 ```bash
-npm run test:unit      # 单元测试（Vitest）
-npm run test:e2e       # E2E 测试（Playwright）
-npm run test:performance # 启动性能测试（Playwright，独立配置）
+npm run test:unit      # 单元测试（Vitest，src/utils/tab.ts 纯逻辑与弹窗白名单）
+npm run test:e2e       # E2E 测试（Playwright，自动拉起 127.0.0.1:1421 的 vite dev server）
+npm run build          # 跑性能测试前先执行：性能测试的 webServer 用的是 vite preview（读 dist/）
+npm run test:performance # 启动性能测试（Playwright，独立配置；需先 npm run build 且 1421 端口空闲）
 npm run test          # 单元测试 + E2E（注意：不含性能测试）
 ```
 
@@ -69,6 +70,9 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 > `cargo test` 需要先有 `dist/`：`tauri::generate_context!` 在编译期校验 `frontendDist` 路径，
 > 干净环境未执行 `npm run build` 会直接 panic。
+>
+> CI（`.github/workflows/main.yml`，打 `v*` tag 触发）会先跑 `test-web` 任务（`npm ci`、typecheck、单元测试、
+> Playwright E2E 与性能测试、生产 bundle 无测试垫片断言），全部通过后才执行三平台打包发布。
 
 ## 构建产物
 
@@ -82,6 +86,10 @@ cargo test --manifest-path src-tauri/Cargo.toml
 | Windows | `src-tauri/target/release/bundle/nsis/mini-browser_<版本>_x64-setup.exe` |
 | Linux | `src-tauri/target/release/bundle/deb/mini-browser_<版本>_amd64.deb` |
 | Linux | `src-tauri/target/release/bundle/appimage/mini-browser_<版本>_amd64.AppImage` |
+
+> **Linux 打包目标**：`src-tauri/tauri.linux.conf.json` 把 Linux 的 bundle `targets` 覆盖为 `["deb"]`，
+> 直接 `npm run tauri build` 只产出 `.deb`；上表的 `.AppImage` 需要显式 `-- --bundles appimage` 才会生成。
+> CI 上传产物时也匹配 `.deb` 及对应平台安装包。
 
 > **注意**：打包必须在**项目根目录**执行 `npm run tauri build`。在 `src-tauri/` 目录里直接跑
 > `npx tauri build` 会因 `src-tauri/package.json` 的 build 脚本指向 `tauri build` 而无限递归
@@ -127,7 +135,7 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   `inject_toolbar(app, page_url)`，URL 由调用点显式传入，scheme 分级也在此判定
 - 所有 tab 操作通过 URL 参数传递（不用 IPC）：
   `__mb_nav/__mb_back/__mb_forward/__mb_switch/__mb_close/__mb_new/__mb_devtools/__mb_clear_cache/__mb_autoclear/__mb_popup`
-  （均需附带会话 token `__mb_t`，见「安全机制」）
+  （均需附带会话 token `__mb_t` 和一次性 nonce `__mb_n`，见「安全机制」）
 - 历史由 Rust 侧按标签维护（`TabState`：`history` 栈 + 游标），不依赖 webview 全局历史——
   避免协议跳转残留导致后退死循环、以及多标签共用一个 webview 时的历史串台
 - 导航归属用 `pending_nav` 绑定：页面加载事件到达时可能已切换标签，按归属标签记账
@@ -166,11 +174,15 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   历史记账与豁免无关：`file://` 页面照常记录后退/前进。
   启动期开关（非运行期回滚）：启动前设环境变量 `MINI_BROWSER_FILE_APP_SCRIPTS=1` 恢复 `file://` 注入
   （`OnceLock` 进程内只读一次，运行期改环境变量不生效）。
+- **弹窗一次性授权（macOS / Windows）**：`on_new_window` 先经 `popup_target_allowed` 白名单与按来源 host 频控，
+  通过后由 Rust `issue_popup_token` 签发一次性 token（绑定目标 URL）连同 `{url, source_tab_id, nav_seq, token}`
+  通过 `popup://request` 发给前端；前端拒绝无 token 或来源标签已关闭的请求，并在建标签时把 token 透传给
+  `create_tab`/`navigate_to_url` 的 `popup_token` 参数，由 Rust `consume_popup_token` 原子核销（重放或用换目标重试均失败）。
 - **弹窗白名单与频控**：弹窗（`window.open` / `target=_blank` / 右键新标签打开）只放行
   `http` / `https` / `about:blank`——**先按原始输入 scheme 校验，再做归一化**，
   避免 `javascript:` 被降级成 Google 搜索 URL 后因 `https://` 前缀放行。
   Linux 在 `popup_target_allowed()` 拦截；macOS/Windows 经 `popup://request` 到前端 `isPopupUrlAllowed()` 拦截。
-  频控按 host 分桶：10 秒窗口内单 host 最多 5 次，进程总配额 30 次兜底；无法解析出 host 的 URL 直接拒绝。
+  频控按**来源页面 host** 分桶（来源无 host 时回落目标 host，都没有则进 `__no_host__` 共享桶）：10 秒窗口内单 host 最多 5 次，进程总配额 30 次兜底；桶数上限 1000 时按插入顺序 FIFO 驱逐最旧桶，不整表清空。
 - **地址栏协议白名单**：只有 `http` / `https` / `file` 与精确 `about:blank`（不带 query 命令串）原样放行，其余 `about:*` 同样降级搜索；裸输入支持 `[IPv6]:端口` 与 `域名:端口`，含 `@` userinfo 或非法端口（非 1..65535）降级搜索。
   `javascript:` / `data:` 等可执行协议降级为搜索词（无手势约束下执行内联脚本有注入风险）。
   内网判定要求恰好 4 段纯数字 IPv4，防止 `127.0.0.1.evil.com` 被误判为内网而走 http。
@@ -188,9 +200,16 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   由 `devtools` 门控（去掉 release 下工具栏「开发者工具」按钮失效）。
 - **日志脱敏**：URL 进入日志前统一 `redact_url()`（截断 query/fragment、UTF-8 字符边界处限长 120 字节），
   不打印完整 `tabs_json` 与命令 `value`；前端对应 `redactUrl()`。调试日志由 `debug_log!` 宏限定为 debug 构建才输出。
-- **设置持久化**：`auto_clear_on_exit` 存于 `<app_data_dir>/settings.json`，`setup()` 启动时恢复，
-  写失败不影响运行（下次启动回落默认值）。临时文件 `settings.json.tmp.<pid>` 写入失败立即清理，
-  历史崩溃残留的 `.tmp.*` 在启动读取设置时清理。
+- **下载、拖拽与粘贴防线**：所有 WebView（主窗口与子 webview）的 `on_download` 只放行 http/https，
+  并拦截 `exe`/`msi`/`bat`/`cmd`/`ps1`/`sh`/`vbs`/`jar`/`dmg`/`appimage` 等可执行或脚本扩展名（当前无下载确认弹窗 UI）；
+  页面默认拖拽落盘导航（drop 链接/文件替换当前页）被显式阻止；地址栏粘贴内容剥除换行与控制字符并限长 2048。
+- **标签关闭一致性（macOS / Windows 子 webview）**：`close_tab` 先调用子 webview `close()`，失败直接返回错误、
+  不修改 Rust pool；前端收到失败后保留标签与配额计数，保证前后端状态一致。新建/切换/关闭的前端生命周期操作
+  经串行队列 `enqueueLifecycle` 下发 IPC，减少快速连续操作时的状态竞态。
+- **设置持久化**：`auto_clear_on_exit` 存于 `<app_data_dir>/settings.json`，启动时经 `parse_settings_json`
+  严格校验（必须是布尔值，未知字段忽略）后恢复，失败回落默认值。写盘用 `settings.json.lock` 跨进程锁串行化
+  （多实例防后写覆盖，锁超时/超 10s 死锁文件自动放弃或清理），临时文件以 `0600` 权限写入后原子 rename；
+  启动只清理修改时间超过 10 秒的陈旧 `.tmp.<pid>`，避免误删另一实例正在写入的临时文件。
 - **退出清理**：开启「退出时清除数据」后，`CloseRequested` 会 `prevent_close()`，清理与超时等待分线程执行
   （不阻塞窗口事件循环）。**Linux** 直接调用原生 `WebsiteDataManager::clear` 并等待其真实完成回调返回后
   才置位退出信号（删除已落盘），另保留 5 秒超时兜底（超时强制退出则不受落盘保证）。
