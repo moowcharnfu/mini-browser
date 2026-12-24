@@ -273,13 +273,16 @@ fn is_host_like(input: &str) -> bool {
         return false;
     }
     let authority = authority_of(input);
-    let Some((host, _)) = parse_host_port(authority) else {
+    let Some((host, port)) = parse_host_port(authority) else {
         return false;
     };
     if input.contains("://") {
         return false;
     }
-    if host.eq_ignore_ascii_case("localhost") {
+    // *.localhost 是 RFC 6761 保留回环域，按主机处理而非搜索词
+    if host.eq_ignore_ascii_case("localhost")
+        || host.to_ascii_lowercase().ends_with(".localhost")
+    {
         return true;
     }
     // 无冒号端口的 IPv6 裸串必须带括号才算（裸 ::1 含多个冒号已被 parse_host_port 拒绝）
@@ -295,23 +298,60 @@ fn is_host_like(input: &str) -> bool {
         // 四段纯数字还要求每段 0..=255（避免 999.999.999.999 被当 IP）
         return labels.iter().all(|l| l.parse::<u8>().is_ok());
     }
+    // 带显式端口的单标签内网名（nas:8080）视为内网主机，不外发搜索引擎；
+    // 无端口的单标签（intranet）仍降级搜索，避免把普通单词误判为内网主机（回滚开关见 single_label_host_allowed）
     if labels.len() < 2 {
-        return false;
+        return labels[0].chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            && labels[0].chars().next().map(|c| c.is_ascii_alphanumeric()).unwrap_or(false)
+            && port.is_some()
+            && single_label_host_allowed();
     }
     let tld = labels[labels.len() - 1];
     tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic())
 }
 
+/// 启动前设置 MINI_BROWSER_SINGLE_LABEL_HOST=0 可回滚「带端口单标签内网名按 URL 打开」行为。
+/// OnceLock 进程内冻结一次，不在运行期反复读环境变量。
+fn single_label_host_allowed() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        std::env::var("MINI_BROWSER_SINGLE_LABEL_HOST")
+            .map(|v| v != "0")
+            .unwrap_or(true)
+    })
+}
+
 /// 本机/内网地址：http 协议优先，避免内网 http 服务被 https 拦下
+/// - localhost 与 *.localhost（RFC 6761 回环）
+/// - .local（mDNS 局域网主机名，绝大多数内网服务为 http）
+/// - IPv6 loopback / unspecified / ULA fc00::/7 / link-local fe80::/10
+/// - IPv4 127/8、10/8、192.168/16、172.16/12、100.64/10（CGNAT/Tailscale）、169.254/16（链路本地）
 fn is_local_host(input: &str) -> bool {
     let Some((host, _)) = parse_host_port(authority_of(input)) else {
         return false;
     };
-    if host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::Ipv6Addr>().map(|ip| ip.is_loopback() || ip.is_unspecified()).unwrap_or(false) {
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || host_lower.ends_with(".local")
+    {
         return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        let seg = ip.segments();
+        // 100.64.0.0/10 等没有对应 Ipv6Addr 稳定方法的段按高 7/10 位判断；
+        // fc00::/7 = 高 7 位 0b1111110，fe80::/10 = 高 10 位 0b1111111010
+        return ip.is_loopback()
+            || ip.is_unspecified()
+            || (seg[0] & 0xfe00) == 0xfc00
+            || (seg[0] & 0xffc0) == 0xfe80;
     }
     // 必须恰好 4 段全为数字且在 0..=255（不能用 filter_map 过滤，否则 127.0.0.1.evil.com 会被误判为内网）
     let labels: Vec<&str> = host.split('.').collect();
+    // 单标签内网主机名（如 nas，仅在带端口且开关开启时经 is_host_like 进入）：同 localhost 走 http
+    if labels.len() == 1 && single_label_host_allowed() {
+        return true;
+    }
     if labels.len() != 4
         || labels
             .iter()
@@ -327,6 +367,8 @@ fn is_local_host(input: &str) -> bool {
         || nums[0] == 10
         || (nums[0] == 192 && nums[1] == 168)
         || (nums[0] == 172 && (16..=31).contains(&nums[1]))
+        || (nums[0] == 100 && (64..=127).contains(&nums[1]))
+        || (nums[0] == 169 && nums[1] == 254)
 }
 
 fn search_url(input: &str) -> String {
@@ -677,8 +719,8 @@ const CTX_MENU_SCRIPT: &str = r#"(function(){
         }
         if(lu){
             add('打开链接',function(){window.location.replace(lu)});
-            // 新标签打开：走 popup 协议命令（Rust 侧白名单+频控），与 _blank 语义一致
-            add('新标签打开链接',function(){cmd('popup',lu)});
+            // 新标签打开：走 window.open（原生弹窗交接路径，三平台统一；不再跳协议命令页导致上下文丢失）
+            add('新标签打开链接',function(){window.open(lu,'_blank')});
             add('复制链接',function(){try{navigator.clipboard.writeText(lu)}catch(e){}});
             menu.appendChild(document.createElement('hr'));
         }
@@ -744,7 +786,13 @@ const POPUP_IFRAME_SCRIPT: &str = r#"(function(){
         // 只中继真实用户点击：合成 click 不劫持（交还原生弹窗拦截）
         if(!e.isTrusted)return;
         var a=e.target.closest('a');if(!a||a.target!=='_blank'||!a.href)return;
-        var u=a.href;if(u.startsWith('about:'))return;
+        var u=a.href;
+        // opaque origin（sandbox 无 allow-same-origin / srcdoc）父页按安全策略不接收中继，
+        // 非 http(s) 也非父页白名单范围——这两类必须交还原生点击（含原生弹窗拦截），
+        // 不能先 preventDefault 再丢弃导致「点了没反应」。
+        if(!location.origin||location.origin==='null')return;
+        if(u.startsWith('about:'))return;
+        if(!u.startsWith('http://')&&!u.startsWith('https://'))return;
         var tok=Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);
         e.preventDefault();e.stopPropagation();
         try{window.parent.postMessage({type:'__mb_popup',url:u,origin:location.origin,nonce:tok},'*')}catch(err){}
@@ -872,7 +920,7 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
     var tg=document.createElement('div');tg.style.cssText='width:32px;height:18px;border-radius:9px;cursor:pointer;flex-shrink:0;background:'+(settings.auto_clear_on_exit?'#6366f1':'#2d2d4a')+';position:relative;';
     tg.innerHTML='<div style="width:14px;height:14px;border-radius:50%;background:#fff;position:absolute;top:2px;left:'+(settings.auto_clear_on_exit?16:2)+';transition:left .15s"></div>';
     tg.addEventListener('click',function(e){if(e.isTrusted)cmd('autoclear','1')});
-    var clr=document.createElement('button');clr.textContent='清除缓存';clr.style.cssText='padding:3px 10px;border:none;border-radius:5px;background:#6366f1;color:#fff;font-size:11px;cursor:pointer;';
+    var clr=document.createElement('button');clr.textContent='清除浏览数据';clr.title='清除缓存与 Cookie 等全部浏览数据（会退出登录）';clr.style.cssText='padding:3px 10px;border:none;border-radius:5px;background:#6366f1;color:#fff;font-size:11px;cursor:pointer;';
     clr.addEventListener('click',function(e){if(e.isTrusted)cmd('clear_cache','1')});
     sp2.appendChild(row);sp2.appendChild(tg);sp2.appendChild(clr);
     d.appendChild(sp2);
@@ -903,7 +951,34 @@ const TOOLBAR_SCRIPT: &str = r#";(function(){
 const MAX_TABS: usize = 10;
 
 /// LRU 阈值：后台超过此数量的 tab 将触发 WebView 销毁
-const LRU_THRESHOLD: usize = 3;
+/// LRU 淘汰阈值：mac/win 后台标签保留独立 WebView，切回不重载。
+/// 阈值取 10（与 MAX_TABS 一致）：极端情况最多 10 个 WebView（约 1-2GB 内存上限量级），
+/// 消除「第 4 个标签一起就把第 1 个登录态/POST 页面销毁」的问题。
+/// 回滚：`MINI_BROWSER_LRU_THRESHOLD=3` 启动前设置可恢复旧值 3。
+const DEFAULT_LRU_THRESHOLD: usize = 10;
+
+fn lru_threshold() -> usize {
+    static T: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("MINI_BROWSER_LRU_THRESHOLD")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1)
+            .unwrap_or(DEFAULT_LRU_THRESHOLD)
+    })
+}
+
+/// 弹窗交接模式：默认开启原生弹窗窗口（Tauri NewWindowResponse::Create），
+/// 恢复 `window.open()` 真实窗口句柄与 `window.opener`（OAuth 弹窗、扫码轮询、postMessage 依赖）。
+/// 回滚：`MINI_BROWSER_POPUP_MODE=deny` 启动前设置恢复旧「Deny + 应用内新标签」行为。
+fn native_popup_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("MINI_BROWSER_POPUP_MODE")
+            .map(|v| v != "deny")
+            .unwrap_or(true)
+    })
+}
 
 /// 单个 tab 保留的最大历史条数，防止长时间浏览导致内存无限增长
 const MAX_HISTORY: usize = 100;
@@ -981,15 +1056,36 @@ impl TabState {
         }
     }
 
-    /// 记录一次已完成的导航：与当前条目等价则只更新 URL，否则截断前向分支后压栈
+    /// 记录一次**新发起**的导航（mac/win `on_navigation`）：新导航一律截断前向分支压栈。
+    /// 不能按「URL 等于前一条/后一条」猜测后退——用户从地址栏或链接点回前一条 URL 是真实新导航，
+    /// 必须丢弃前向分支。真正的后退/前进由 go_back/go_forward 在命令层显式调用。
     fn record(&mut self, url: &str) {
+        // 同 path+query（忽略 fragment）→ 视为 hash 路由切换，就地更新当前条目的完整 URL（含 hash）
         if urls_equivalent(&self.url, url) {
-            self.url = url.to_string();
-            self.provisional = None;
-            self.superseded.clear();
+            self.update_hash_url(url);
             return;
         }
         self.push(url);
+        self.provisional = None;
+        self.superseded.clear();
+    }
+
+    /// 仅 fragment 变化的导航（SPA hash 路由）：就地更新当前条目的完整 URL（含 hash），不新增历史
+    fn update_hash_url(&mut self, url: &str) {
+        self.url = url.to_string();
+        if self.history_index < self.history.len() {
+            self.history[self.history_index] = url.to_string();
+        }
+        self.provisional = None;
+        self.superseded.clear();
+    }
+
+    /// 把当前条目同步到原生后退/前进落地后的真实 URL（地址栏/右键触发的原生 history 回退）
+    fn sync_traverse_url(&mut self, url: &str) {
+        self.url = url.to_string();
+        if self.history_index < self.history.len() {
+            self.history[self.history_index] = url.to_string();
+        }
         self.provisional = None;
         self.superseded.clear();
     }
@@ -1013,6 +1109,37 @@ impl TabState {
         }
         self.push(url);
         self.provisional = Some((self.history_index, url.to_string()));
+    }
+
+    /// Linux 重定向中间跳：上一次加载尚未 Finished 期间到来的非主动导航属于同一导航链的下一跳，
+    /// 就地改写当前临时条目 URL（不压新栈），最终由 finalize 用最终落地 URL 修正——
+    /// 避免 `/r1 → /r2 → /final` 被压成多条历史导致「后退重新跑 302 重放一次性 code」。
+    /// 不加入 superseded：重定向后地址栏/Finished 一律以后来的最终 URL 为准。
+    fn merge_redirect_into_provisional(&mut self, url: &str) {
+        if let Some((idx, _)) = self.provisional.clone() {
+            if idx == self.history_index && idx < self.history.len() {
+                self.history[idx] = url.to_string();
+                self.url = url.to_string();
+                return;
+            }
+        }
+        self.record_provisional(url);
+    }
+
+    /// 取消当前临时条目标记（保留 URL，防止切走后迟到的 Finished 改写其它条目）
+    fn clear_provisional(&mut self) {
+        self.provisional = None;
+    }
+
+    /// 将当前游标所在条目设为临时条目并指向目标 URL（切标签/前进后退恢复视图用，不新增历史项）
+    fn set_provisional_at_cursor(&mut self, url: &str) {
+        let idx = self.history_index;
+        if idx < self.history.len() {
+            self.history[idx] = url.to_string();
+            self.url = url.to_string();
+            self.provisional = Some((idx, url.to_string()));
+        }
+        self.superseded.clear();
     }
 
     /// 页面加载完成：用最终 URL 修正临时条目
@@ -1108,9 +1235,16 @@ struct WebViewPool {
     /// 必须精确匹配：不能用 "http://localhost" 前缀，否则浏览 localhost:3000 等本地站点时
     /// 会被当成应用自身页面 → 不注入工具栏、不记历史、兜底线程也跳过 → 该页完全不可用
     app_url_prefixes: Vec<String>,
-    /// 进行中导航的归属标签：(tab_id, 目标 URL)
-    /// 页面加载事件到达时可能已经切换过标签，必须按归属标签记账，否则会写到别的标签上
-    pending_nav: Option<(i32, String)>,
+    /// Linux 当前正在进行的加载链：(归属 tab_id, 链最近记录的 URL)。
+    /// 单一字段承载归属与合并（替代旧双字段）：页面加载事件到达时可能已切换标签，
+    /// 切标签会重置本字段；Finished 若不属于当前 active_load（迟到旧标签完成事件）不会串到别的标签。
+    active_load: Option<(i32, String)>,
+    /// 被标签切换打断、尚未收到 Finished 的旧加载链（URL → 原归属 tab_id，上限 4 防无限增长）：
+    /// 迟到的旧 Finished 到达时只结算原标签，绝不消费当前 active_load 或改写当前标签
+    interrupted_loads: HashMap<String, i32>,
+    /// mac/win：由 go_back_tab/go_forward_tab 发起的原生历史导航预期 URL（一次性消费，
+    /// 用于 `on_navigation` 回调时区分「本次来自后退/前进」与「新发起导航」——不靠 URL 相邻猜测）
+    expected_traverse: HashMap<i32, String>,
     /// 全局单调递增导航序号：每次 upsert_tab 递增，弹窗携带发起时的值供校验迟到请求
     nav_seq_counter: u64,
     /// 已签发的弹窗一次性 token → (绑定目标 URL, 签发时来源标签 nav_seq)
@@ -1144,7 +1278,9 @@ impl WebViewPool {
             content_height: 800.0,
             devtools_open: HashSet::new(),
             last_page_url: String::new(),
-            pending_nav: None,
+            active_load: None,
+            interrupted_loads: HashMap::new(),
+            expected_traverse: HashMap::new(),
             nav_seq_counter: 0,
             popup_tokens: HashMap::new(),
             popup_token_order: VecDeque::new(),
@@ -1170,7 +1306,8 @@ impl WebViewPool {
             }
         }
         // 登记导航归属：页面加载事件按此标签记账
-        self.pending_nav = Some((tab_id, url.to_string()));
+        self.interrupted_loads.remove(url);
+        self.active_load = Some((tab_id, url.to_string()));
     }
 
     /// 登记 webview；若该 tab 已有旧句柄，返回旧句柄交由调用方在锁外关闭
@@ -1206,7 +1343,8 @@ impl WebViewPool {
     /// LRU 淘汰：当 webview 数超过阈值时，摘除最久未使用的，返回待关闭的 webview（由调用方在锁外关闭）
     fn evict_lru(&mut self) -> Vec<tauri::Webview> {
         let mut evicted = Vec::new();
-        while self.webviews.len() > LRU_THRESHOLD {
+        let threshold = lru_threshold();
+        while self.webviews.len() > threshold {
             let evict_id = self.lru_order.iter().find(|&&id| {
                 self.active_tab_id != Some(id) && self.webviews.contains_key(&id)
             }).copied();
@@ -1253,8 +1391,137 @@ impl WebViewPool {
 
     fn record_navigation(&mut self, tab_id: i32, url: &str) {
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            // 若本次导航是 go_back_tab/go_forward_tab 发起并已在命令层移动过游标，则只同步 URL 不压栈；
+            // 其余来自页内按钮/右键的原生 back/forward 由下方 sync_page_traverse 负责
+            if let Some(expected) = self.expected_traverse.remove(&tab_id) {
+                if urls_equivalent(&expected, url) {
+                    tab.sync_traverse_url(url);
+                    return;
+                }
+            }
             tab.record(url);
         }
+    }
+
+    /// 期望后退/前进落地 URL（go_back_tab/go_forward_tab 调用，让随后的 on_navigation 不重复压栈）
+    fn expect_traverse(&mut self, tab_id: i32, url: &str) {
+        self.expected_traverse.insert(tab_id, url.to_string());
+    }
+
+    /// 清除期望标记（原生 history.back() 因跨文档加载失败未产生 on_navigation 时的兜底清理）
+    fn clear_expected_traverse(&mut self, tab_id: i32) {
+        self.expected_traverse.remove(&tab_id);
+    }
+
+    /// Linux 统一导航入口（由命令层/IPC 主动发起）：设置 active、绑定归属、按 push_new 决定是否压临时条目。
+    /// push_new=true：用户新导航（地址栏输入、新建标签），压入临时条目，Finished 时按最终 URL 修正；
+    /// push_new=false：恢复既有标签视图（切标签、前进/后退、关闭后切换），游标已在目标处，不压新条目。
+    fn begin_linux_load(&mut self, tab_id: i32, url: &str, push_new: bool) {
+        // 上一个标签还有未完成的临时条目（本次切换打断了它的加载）→ 清掉它的临时标记，避免被后续事件改写
+        if let Some((prev_id, prev_url)) = self.active_load.take() {
+            if prev_id != tab_id {
+                if let Some(prev) = self.tabs.get_mut(&prev_id) {
+                    prev.clear_provisional();
+                }
+                // 登记被中断的旧加载，供其迟到 Finished 归属原标签（上限 4 个，超出时清最早插入项）
+                if !url::Url::parse(&prev_url).map(|u| u.scheme() == "about").unwrap_or(false) {
+                    self.interrupted_loads.insert(prev_url, prev_id);
+                    while self.interrupted_loads.len() > 4 {
+                        let k = self.interrupted_loads.keys().next().cloned();
+                        if let Some(k) = k { self.interrupted_loads.remove(&k); } else { break; }
+                    }
+                }
+            }
+        }
+        if push_new {
+            self.upsert_tab(tab_id, url);
+        } else if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            tab.set_provisional_at_cursor(url);
+        }
+        self.active_tab_id = Some(tab_id);
+        self.touch_lru(tab_id);
+        self.active_load = Some((tab_id, url.to_string()));
+    }
+
+    /// Linux：处理一次非主动发起的 PageLoadEvent::Started（wry 把 WebKit Committed 映射成 Started）。
+    /// 不在这里 emit 给前端——统一由 Finished 用最终落地 URL 同步，避免 302 中间 URL 污染前端历史。
+    fn handle_linux_started(&mut self, url: &str) {
+        if url.starts_with("about:blank") {
+            return;
+        }
+        if let Some((owner_id, _)) = self.active_load.clone() {
+            if self.active_tab_id == Some(owner_id) {
+                // 当前活跃标签加载未完成期间的所有后续 Started（含 302 每一跳 Committed）合并进同一临时条目
+                self.active_load = Some((owner_id, url.to_string()));
+                if let Some(tab) = self.tabs.get_mut(&owner_id) {
+                    tab.merge_redirect_into_provisional(url);
+                }
+            }
+            // 非活跃归属标签（切换后被迟到的旧加载顶回）→ 忽略，不覆盖其它标签历史
+            return;
+        }
+        if let Some(owner) = self.active_tab_id {
+            // 页内新发起导航：先检查是否页内 back/forward（命中相邻历史项则移动游标），否则压临时条目
+            self.active_load = Some((owner, url.to_string()));
+            if !self.sync_page_traverse(owner, url) {
+                self.begin_navigation(owner, url);
+            }
+        }
+    }
+
+    /// Linux：处理一次 PageLoadEvent::Finished，返回需要向前端同步的 UrlPayload（仅当前活跃标签）
+    fn handle_linux_finished(&mut self, url: &str) -> Option<UrlPayload> {
+        if url.starts_with("about:blank") {
+            return None;
+        }
+        // 命中被中断的旧加载：结算到原归属标签，保留当前 active_load 不变
+        let matched_old = self.interrupted_loads
+            .iter()
+            .find(|(k, _)| urls_equivalent(k, url))
+            .map(|(k, id)| (k.clone(), *id));
+        if let Some((k, old_id)) = matched_old {
+            self.interrupted_loads.remove(&k);
+            if self.tabs.contains_key(&old_id) {
+                if let Some(t) = self.tabs.get_mut(&old_id) {
+                    if urls_equivalent(&t.url, url) || t.provisional.is_none() {
+                        t.url = url.to_string();
+                    }
+                }
+            }
+            return None;
+        }
+        let load = self.active_load.take()?;
+        let owner = load.0;
+        if !self.tabs.contains_key(&owner) {
+            return None;
+        }
+        self.finish_navigation(owner, url);
+        if self.active_tab_id == Some(owner) {
+            Some(UrlPayload { tab_id: owner, url: url.to_string() })
+        } else {
+            None
+        }
+    }
+
+    /// 页内后退/前进（非 go_back_tab 按钮发起）：把 URL 同步到已存在的相邻历史项并移动游标，避免重复压栈
+    fn sync_page_traverse(&mut self, tab_id: i32, url: &str) -> bool {
+        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+            if tab.history_index > 0
+                && urls_equivalent(&tab.history[tab.history_index - 1], url)
+            {
+                tab.go_back();
+                tab.sync_traverse_url(url);
+                return true;
+            }
+            if tab.history_index + 1 < tab.history.len()
+                && urls_equivalent(&tab.history[tab.history_index + 1], url)
+            {
+                tab.go_forward();
+                tab.sync_traverse_url(url);
+                return true;
+            }
+        }
+        false
     }
 
     /// 导航开始：写入临时条目（后续由 finalize 用最终 URL 修正）
@@ -1365,36 +1632,31 @@ fn create_tab(
     };
     let popup_pool = app.state::<Arc<Mutex<WebViewPool>>>().inner().clone();
     let webview_builder = webview_builder
-        .on_new_window(move |url, _features| {
+        .on_new_window(move |url, features| {
             let url_str = url.to_string();
-            debug_log!("[on_new_window] url={}", redact_url(&url_str));
-            // 只放行 http/https/about:blank：file:// 等本地文件不允许经 window.open 转应用内标签
-            let Some(target) = popup_target_allowed(&url_str) else {
-                debug_log!("[on_new_window] refused non-http popup");
-                return NewWindowResponse::Deny;
-            };
-            // 频控按来源标签当前 URL 的 host 分桶（子 webview 的 webview.url() 即来源页面 URL）
-            let source_url = lock_pool(&popup_pool).tab_url(tab_id).unwrap_or_default();
-            if !popup_rate_limit_allow(&source_url, &target) {
+            debug_log!("[on_new_window] tab_id={} url={}", tab_id, redact_url(&url_str));
+            if !native_popup_enabled() {
+                // 回滚路径（MINI_BROWSER_POPUP_MODE=deny）：恢复旧 Deny + 应用内标签通道
+                if let Some(target) = popup_target_allowed(&url_str) {
+                    let source_url = lock_pool(&popup_pool).tab_url(tab_id).unwrap_or_default();
+                    if popup_rate_limit_allow(&source_url, &target) {
+                        if let Some((token, nav_seq)) = issue_popup_token(&nav_app_popup, &target) {
+                            let _ = nav_app_popup.emit(
+                                "popup://request",
+                                PopupPayload { url: target, source_tab_id: Some(tab_id), source_url: source_url.clone(), nav_seq, token },
+                            );
+                        }
+                    }
+                }
                 return NewWindowResponse::Deny;
             }
-            let (token, nav_seq) = match issue_popup_token(&nav_app_popup, &target) {
-                Some(v) => v,
-                None => return NewWindowResponse::Deny,
-            };
-            let source_tab_id = Some(tab_id);
-            if let Err(e) = nav_app_popup.emit(
-                "popup://request",
-                PopupPayload {
-                    url: target,
-                    source_tab_id,
-                    nav_seq,
-                    token,
-                },
-            ) {
-                debug_log!("[on_new_window] emit popup://request failed: {}", e);
+            // 原生弹窗交接：window.open() 返回真实 WindowProxy、新页面 window.opener 指向来源页，
+            // OAuth 弹窗、扫码轮询、postMessage(opener) 由内核原生机制完成（同 Cookie/Storage 存储）。
+            let source_hint = source_popup_host(&popup_pool, tab_id);
+            match open_native_popup_window(&nav_app_popup, &url_str, &source_hint, features) {
+                Some(w) => NewWindowResponse::Create { window: w },
+                None => NewWindowResponse::Deny,
             }
-            NewWindowResponse::Deny
         })
         .on_download(move |_webview, event| match event {
             tauri::webview::DownloadEvent::Requested { url, .. } => allow_download_event(&url),
@@ -1506,12 +1768,13 @@ fn activate_tab(active_tab_id: i32, focus: bool, app: AppHandle) -> ActivateResu
     debug_log!("[diag] activate_tab: prev_active={:?} webviews_count={}", prev_active, pool_guard.webviews.len());
 
     if cfg!(target_os = "linux") {
-        // Linux: 导航主 webview 到该 tab 的 URL
+        // Linux: 切标签 = 恢复到该 tab 的上次视图（push_new=false，不压新历史），并重置加载链归属
         let url = pool_guard.tab_url(active_tab_id).unwrap_or_default();
+        pool_guard.begin_linux_load(active_tab_id, &url, false);
         drop(pool_guard);
         if !url.is_empty() && url != "about:blank" {
             debug_log!("[diag] activate_tab: Linux navigating main webview to url={}", redact_url(&url));
-            navigate_main(&app, &url);
+            navigate_main_replace(&app, &url);
         }
         return ActivateResult {
             tab_id: active_tab_id,
@@ -1628,27 +1891,41 @@ fn navigate_to_url(
 
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
     // 更新 tab 状态（URL + 历史栈）；新建标签检查上限与插入在同一把锁内完成，避免并发超限
+    if cfg!(target_os = "linux") {
+        let (push_new, effective_target) = {
+            let mut pool_guard = lock_pool(&pool);
+            if !pool_guard.tabs.contains_key(&tab_id) {
+                if pool_guard.tab_count() >= MAX_TABS {
+                    return Err(format!("达到最大标签数量限制 ({})", MAX_TABS));
+                }
+                pool_guard.insert_tab_only(tab_id, "about:blank");
+            }
+            // 前端切标签/关标签时也会调 navigate_to_url(tab.url)：目标与该标签视图 URL 相同 → 恢复视图不压栈；
+            // 不同 → 用户主动新导航，压临时条目
+            let current_view = pool_guard.tab_url(tab_id).unwrap_or_default();
+            let push_new = !urls_equivalent(&current_view, &target);
+            pool_guard.begin_linux_load(tab_id, &target, push_new);
+            (push_new, target.clone())
+        };
+        debug_log!("[diag] navigate_to_url: Linux navigating main webview push_new={} to {}", push_new, redact_url(&effective_target));
+        if push_new {
+            navigate_main(&app, &effective_target);
+        } else {
+            navigate_main_replace(&app, &effective_target);
+        }
+        return Ok(());
+    }
+
+    // 非 Linux：保留原建 tab 与历史登记（on_navigation 回调内 record_navigation 对同 URL 幂等）
     {
         let mut pool_guard = lock_pool(&pool);
         if !pool_guard.tabs.contains_key(&tab_id) {
             if pool_guard.tab_count() >= MAX_TABS {
                 return Err(format!("达到最大标签数量限制 ({})", MAX_TABS));
             }
-            // 新建标签初始历史带 about:blank，与前端 tab.history 保持一致
             pool_guard.insert_tab_only(tab_id, "about:blank");
         }
         pool_guard.upsert_tab(tab_id, &target);
-        // Linux: 确保 active_tab_id 同步更新，供工具栏取标签列表
-        if cfg!(target_os = "linux") {
-            pool_guard.set_active(tab_id);
-        }
-    }
-
-    if cfg!(target_os = "linux") {
-        // Linux: 直接导航主 webview
-        debug_log!("[diag] navigate_to_url: Linux navigating main webview to: {}", redact_url(&target));
-        navigate_main(&app, &target);
-        return Ok(());
     }
 
     // macOS/Windows: 导航子 webview
@@ -1738,47 +2015,87 @@ fn navigate_tab_url(tab_id: i32, url: &str, app: &AppHandle) -> Result<(), Strin
 }
 
 #[tauri::command]
-fn go_back_tab(tab_id: i32, app: AppHandle) {
+fn go_back_tab(tab_id: i32, app: AppHandle) -> Option<String> {
     debug_log!("[go_back_tab] tab_id={}", tab_id);
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
     let target = {
         let mut g = lock_pool(&pool);
         g.go_back(tab_id)
     };
-    let Some(url) = target else { return; };
+    let url = target?;
     if url.is_empty() {
-        return;
+        return None;
     }
     if cfg!(target_os = "linux") {
-        // Linux: 历史由 Rust 按 tab 维护，导航到该 tab 的上一条 URL
+        // Linux: 游标已移动，恢复目标条目视图（push_new=false 不压新历史）
+        lock_pool(&pool).begin_linux_load(tab_id, &url, false);
         navigate_main_replace(&app, &url);
-        return;
+        return Some(url);
     }
-    if let Err(e) = navigate_tab_url(tab_id, &url, &app) {
-        debug_log!("[go_back_tab] navigate failed: {}", e);
+    // mac/win：优先调用内核原生 history.back()（走原生 Back-Forward 列表，保留页面 JS/POST 状态，
+    // 与右键菜单 window.history.back() 一致，不再往原生历史堆新条目）；
+    // WebView 被回收重建或原生列表为空时回落按 URL 导航。
+    let native_done = if let Some(wv) = lock_pool(&pool).webviews.get(&tab_id).cloned() {
+        {
+            let mut g = lock_pool(&pool);
+            g.expect_traverse(tab_id, &url);
+        }
+        let ok = wv.eval("window.history.back();").is_ok();
+        if !ok {
+            lock_pool(&pool).clear_expected_traverse(tab_id);
+        }
+        ok
+    } else {
+        false
+    };
+    if !native_done {
+        lock_pool(&pool).clear_expected_traverse(tab_id);
+        if let Err(e) = navigate_tab_url(tab_id, &url, &app) {
+            debug_log!("[go_back_tab] fallback navigate failed: {}", e);
+            return None;
+        }
     }
+    Some(url)
 }
 
 #[tauri::command]
-fn go_forward_tab(tab_id: i32, app: AppHandle) {
+fn go_forward_tab(tab_id: i32, app: AppHandle) -> Option<String> {
     debug_log!("[go_forward_tab] tab_id={}", tab_id);
     let pool = app.state::<Arc<Mutex<WebViewPool>>>();
     let target = {
         let mut g = lock_pool(&pool);
         g.go_forward(tab_id)
     };
-    let Some(url) = target else { return; };
+    let url = target?;
     if url.is_empty() {
-        return;
+        return None;
     }
     if cfg!(target_os = "linux") {
-        // Linux: 历史由 Rust 按 tab 维护，导航到该 tab 的下一条 URL
+        lock_pool(&pool).begin_linux_load(tab_id, &url, false);
         navigate_main_replace(&app, &url);
-        return;
+        return Some(url);
     }
-    if let Err(e) = navigate_tab_url(tab_id, &url, &app) {
-        debug_log!("[go_forward_tab] navigate failed: {}", e);
+    let native_done = if let Some(wv) = lock_pool(&pool).webviews.get(&tab_id).cloned() {
+        {
+            let mut g = lock_pool(&pool);
+            g.expect_traverse(tab_id, &url);
+        }
+        let ok = wv.eval("window.history.forward();").is_ok();
+        if !ok {
+            lock_pool(&pool).clear_expected_traverse(tab_id);
+        }
+        ok
+    } else {
+        false
+    };
+    if !native_done {
+        lock_pool(&pool).clear_expected_traverse(tab_id);
+        if let Err(e) = navigate_tab_url(tab_id, &url, &app) {
+            debug_log!("[go_forward_tab] fallback navigate failed: {}", e);
+            return None;
+        }
     }
+    Some(url)
 }
 
 #[tauri::command]
@@ -2016,22 +2333,89 @@ fn clear_browsing_data_inner_with(app: &AppHandle, completed: impl FnOnce() + Se
         completed();
         return;
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
     {
-        if let Some(main) = app.get_webview_window("main") {
-            if let Err(e) = main.clear_all_browsing_data() {
-                debug_log!("[clear] main webview clear failed: {}", e);
-            }
-        }
-        let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-        let webviews: Vec<tauri::Webview> = {
-            let g = lock_pool(&pool);
-            g.webviews.values().cloned().collect()
+        use objc2::rc::Retained;
+        use objc2::MainThreadMarker;
+        use objc2_foundation::NSDate;
+        use objc2_web_kit::{WKWebView, WKWebsiteDataStore};
+        let Some(main) = app.get_webview_window("main") else {
+            completed();
+            return;
         };
-        for wv in webviews {
-            if let Err(e) = wv.clear_all_browsing_data() {
-                debug_log!("[clear] tab webview clear failed: {}", e);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        // 所有子 webview 与主窗口共用 WKWebsiteDataStore（默认持久化 store），清主窗口的 dataStore 即全应用生效
+        let sent = main.with_webview(move |pv| {
+            unsafe {
+                let Some(mtm) = MainThreadMarker::new() else {
+                    let _ = tx.send(());
+                    return;
+                };
+                let Some(wv) = Retained::<WKWebView>::retain(pv.inner() as *mut WKWebView) else {
+                    let _ = tx.send(());
+                    return;
+                };
+                let store = wv.configuration().websiteDataStore();
+                let types = WKWebsiteDataStore::allWebsiteDataTypes(mtm);
+                let date = NSDate::dateWithTimeIntervalSince1970(0.0);
+                let tx2 = tx.clone();
+                let handler = block2::RcBlock::new(move || {
+                    let _ = tx2.send(());
+                });
+                store.removeDataOfTypes_modifiedSince_completionHandler(&types, &date, &handler);
             }
+            drop(tx);
+        });
+        if sent.is_err() {
+            let _ = main.clear_all_browsing_data();
+            completed();
+            return;
+        }
+        if rx.recv_timeout(BROWSING_DATA_CLEAR_TIMEOUT).is_err() {
+            debug_log!("[clear] macOS WKWebsiteDataStore clear callback timeout");
+        }
+        completed();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::ClearBrowsingDataCompletedHandler;
+        use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2Profile2, ICoreWebView2_13};
+        use windows_core::Interface;
+        let Some(main) = app.get_webview_window("main") else {
+            completed();
+            return;
+        };
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let sent = main.with_webview(move |pv| {
+            let result = unsafe {
+                pv.controller()
+                    .CoreWebView2()
+                    .and_then(|wv| wv.cast::<ICoreWebView2_13>())
+                    .and_then(|wv13| wv13.Profile())
+                    .and_then(|p| p.cast::<ICoreWebView2Profile2>())
+                    .and_then(|profile| {
+                        let tx2 = tx.clone();
+                        profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(
+                            Box::new(move |_| {
+                                let _ = tx2.send(());
+                                Ok(())
+                            }),
+                        ))
+                    })
+            };
+            if let Err(e) = result {
+                debug_log!("[clear] Windows WebView2 ClearBrowsingDataAll failed: {}", e);
+                let _ = tx.send(());
+            }
+            drop(tx);
+        });
+        if sent.is_err() {
+            let _ = main.clear_all_browsing_data();
+            completed();
+            return;
+        }
+        if rx.recv_timeout(BROWSING_DATA_CLEAR_TIMEOUT).is_err() {
+            debug_log!("[clear] Windows ClearBrowsingDataAll callback timeout");
         }
         completed();
     }
@@ -2059,16 +2443,27 @@ fn try_run_browsing_data_clear(app: &AppHandle, completed: impl FnOnce() + Send 
 }
 
 fn clear_browsing_data_inner(app: &AppHandle) {
-    // 手动清理与退出清理互斥：已在清理（含退出清理）则忽略本次请求，不并发打原生接口
+    // 手动清理与退出清理互斥：已在清理（含退出清理）则忽略本次请求，不并发打原生接口。
+    // 三平台统一在工作线程执行 try_run：clear_browsing_data 是非 async 命令（在主线程 IPC 调度），
+    // 若在工作线程以外调用会阻塞主线程 recv_timeout，而原生完成回调必须回主线程执行 → 死等满 4s 超时！
     let app = app.clone();
-    if cfg!(target_os = "linux") {
-        // Linux 需要在工作线程等待原生回调：先在工作线程里 try_run，避免在 IPC 线程阻塞
-        std::thread::spawn(move || {
-            let _ = try_run_browsing_data_clear(&app, || ());
+    std::thread::spawn(move || {
+        // mac/win 在原生删除真实完成后刷新当前活跃标签；Linux 按钮路径随后由页面恢复（或手动清理命令路径）负责导航
+        let is_linux = cfg!(target_os = "linux");
+        let app_for_cb = app.clone();
+        let ok = try_run_browsing_data_clear(&app, move || {
+            if !is_linux {
+                let pool = app_for_cb.state::<Arc<Mutex<WebViewPool>>>();
+                let active_id = lock_pool(&pool).active_tab_id;
+                if let Some(tab_id) = active_id {
+                    let _ = reload_tab(tab_id, app_for_cb);
+                }
+            }
         });
-    } else {
-        let _ = try_run_browsing_data_clear(&app, || ());
-    }
+        if !ok {
+            debug_log!("[clear] manual clear skipped: another clear is running");
+        }
+    });
 }
 
 #[tauri::command]
@@ -2086,6 +2481,8 @@ struct PopupPayload {
     url: String,
     /// 发起弹窗的来源标签 id（主窗口 on_new_window 取 active_tab_id）
     source_tab_id: Option<i32>,
+    /// 签发时来源标签的 URL（脱敏前完整串仅传回前端进程内，前端用来比对来源是否已跳走）
+    source_url: String,
     /// 来源标签当时的导航序号（用于识别迟到的弹窗请求是否还属于该次导航上下文）
     nav_seq: u64,
     /// 一次性授权 token：前端建标签时透传给 create_tab/navigate_to_url，Rust 原子消费并校验绑定 URL
@@ -2264,13 +2661,13 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
     // value 可能含导航目标的 query（token/session 参数），进日志前脱敏
     debug_log!("[diag] toolbar: COMMAND {}={}", key, redact_url(value));
 
-    // 各命令返回要跳转的目标 URL；None 表示「本次不改变页面」，
+    // 各命令返回 (跳转目标 URL, 是否为新压栈导航)；None 表示「本次不改变页面」，
     // 由结尾统一把页面恢复到当前 active tab，避免命令页残留导致原页面丢失
-    let target: Option<String> = match key {
+    let action: (Option<String>, bool) = match key {
         "__mb_nav" => {
             let target = normalize_url_input(value);
             if target.is_empty() {
-                None
+                (None, false)
             } else {
                 let chosen = {
                     let mut g = lock_pool(&pool);
@@ -2283,23 +2680,21 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                             debug_log!("[diag] toolbar: NAV refused, tab limit reached");
                             None
                         }
-                        None => Some(NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed)),
+                        None => {
+                            let new_id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
+                            g.insert_tab_only(new_id, "about:blank");
+                            Some(new_id)
+                        }
                     };
-                    if let Some(id) = id {
-                        // 走 upsert_tab：写入临时历史条目并绑定 pending_nav，
-                        // 重定向时由 Finished 的 finalize 修正为最终 URL
-                        g.upsert_tab(id, &target);
-                        g.set_active(id);
-                        Some(id)
-                    } else {
-                        None
-                    }
+                    id.map(|tab_id| {
+                        g.begin_linux_load(tab_id, &target, true);
+                        tab_id
+                    })
                 };
-                if let Some(tab_id) = chosen {
-                    debug_log!("[diag] toolbar: NAV tab_id={} target={}", tab_id, target);
-                    Some(target)
+                if chosen.is_some() {
+                    (Some(target), true)
                 } else {
-                    None
+                    (None, false)
                 }
             }
         }
@@ -2311,9 +2706,9 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
             };
             let url = target.unwrap_or(fallback);
             if url.is_empty() {
-                None
+                (None, false)
             } else {
-                Some(url)
+                (Some(url), false)
             }
         }
         "__mb_forward" => {
@@ -2324,9 +2719,9 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
             };
             let url = target.unwrap_or(fallback);
             if url.is_empty() {
-                None
+                (None, false)
             } else {
-                Some(url)
+                (Some(url), false)
             }
         }
         "__mb_switch" => {
@@ -2334,17 +2729,16 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
             let mut out = None;
             {
                 let mut g = lock_pool(&pool);
-                // 目标标签必须存在：否则 active 会指向不存在的 id，状态与页面彻底脱节
                 if !g.tabs.contains_key(&switch_id) {
                     debug_log!("[diag] toolbar: SWITCH unknown tab_id={}", switch_id);
                 } else {
-                    g.set_active(switch_id);
                     let url = g.tab_url(switch_id).unwrap_or_else(|| "about:blank".to_string());
                     debug_log!("[diag] toolbar: SWITCH tab_id={} url={}", switch_id, redact_url(&url));
+                    g.begin_linux_load(switch_id, &url, false);
                     out = Some(url);
                 }
             }
-            out
+            (out, false)
         }
         "__mb_close" => {
             let close_id = value.parse::<i32>().unwrap_or(0);
@@ -2359,30 +2753,32 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                     let was_active = g.active_tab_id == Some(close_id);
                     let pos = g.tab_order.iter().position(|&id| id == close_id);
                     g.remove(close_id);
-                    let url = if was_active {
-                        // 关闭的是 active tab：内容区跟随新 active，避免页面与工具栏状态脱节
-                        // 与前端 pickNextActiveTab 一致：优先前一个标签，没有则后一个
+                    if was_active {
                         let next = match pos {
                             Some(p) if p > 0 => Some(g.tab_order[p - 1]),
                             Some(p) if p < g.tab_order.len() => Some(g.tab_order[p]),
                             _ => g.tab_order.back().copied(),
                         };
-                        g.active_tab_id = next;
-                        next.and_then(|id| g.tab_url(id))
-                            .filter(|u| !u.is_empty() && u != "about:blank")
-                            .unwrap_or_else(|| "about:blank".to_string())
-                    } else {
-                        // 非 active tab 关闭：页面保持在当前 active tab 的 URL
-                        // 注意：这里必须直接读 g，不能再调 active_url()（其内部会再次取同一把锁，同线程重入自死锁）
-                        g.active_tab_id
+                        let next_url = next
                             .and_then(|id| g.tab_url(id))
-                            .unwrap_or_else(|| "about:blank".to_string())
-                    };
-                    debug_log!("[diag] toolbar: CLOSE tab_id={} -> {}", close_id, url);
-                    out = Some(url);
+                            .filter(|u| !u.is_empty() && u != "about:blank")
+                            .unwrap_or_else(|| "about:blank".to_string());
+                        if let Some(next_id) = next {
+                            g.begin_linux_load(next_id, &next_url, false);
+                        }
+                        out = Some(next_url);
+                    } else {
+                        // 关闭的是非当前标签：恢复原页面视图但不新增历史条目
+                        if let Some(cur) = g.active_tab_id {
+                            let cur_url = g.tab_url(cur).unwrap_or_else(|| "about:blank".to_string());
+                            g.begin_linux_load(cur, &cur_url, false);
+                        }
+                        out = Some(g.active_tab_id.and_then(|id| g.tab_url(id)).unwrap_or_else(|| "about:blank".to_string()));
+                    }
+                    debug_log!("[diag] toolbar: CLOSE tab_id={}", close_id);
                 }
             }
-            out
+            (out, false)
         }
         "__mb_new" => {
             let mut out = None;
@@ -2393,45 +2789,92 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                 } else {
                     let new_id = NEXT_TAB_ID.fetch_add(1, Ordering::Relaxed);
                     g.insert_tab_only(new_id, "about:blank");
-                    g.set_active(new_id);
+                    g.begin_linux_load(new_id, "about:blank", false);
                     debug_log!("[diag] toolbar: NEW tab");
                     out = Some("about:blank".to_string());
                 }
             }
-            out
+            (out, false)
         }
         "__mb_devtools" => {
             if let Some(wv) = app.get_webview_window("main") {
                 wv.open_devtools();
             }
-            None
+            (None, false)
         }
         "__mb_clear_cache" => {
-            clear_browsing_data(app.clone());
-            None
+            // 先清后恢复：原生 WebsiteDataManager::clear 回调（真实落盘完成）后才恢复原页面，
+            // 避免清理未完成时页面 reload 把旧 Cookie/localStorage 重新种回。清理期间主窗口停在
+            // about:blank 命令页（空页无旧页面脚本），最多等 BROWSING_DATA_CLEAR_TIMEOUT(4s)。
+            let clear_app = app.clone();
+            let started = std::thread::spawn(move || {
+                let restore = {
+                    let pool = clear_app.state::<Arc<Mutex<WebViewPool>>>();
+                    let mut g = lock_pool(&pool);
+                    let cur_id = g.active_tab_id;
+                    cur_id.map(|id| {
+                        let url = g.tab_url(id).unwrap_or_else(|| "about:blank".to_string());
+                        g.begin_linux_load(id, &url, false);
+                        url
+                    })
+                };
+                let restore_app = clear_app.clone();
+                let restore_app_cb = restore_app.clone();
+                let ok = try_run_browsing_data_clear(&clear_app, move || {
+                    let url = restore.unwrap_or_else(|| "about:blank".to_string());
+                    navigate_main_replace(&restore_app_cb, &url);
+                });
+                if !ok {
+                    // 互斥锁被占用（已有清理进行中）：立即恢复页面，避免卡在空白页
+                    let url = active_tab_url(&restore_app);
+                    navigate_main_replace(&restore_app, &url);
+                }
+            });
+            let _ = started;
+            return;
         }
         "__mb_autoclear" => {
             let settings = app.state::<Arc<Mutex<SessionSettings>>>();
-            {
+            let next_settings = {
                 let mut s = lock_settings(&settings);
                 s.auto_clear_on_exit = !s.auto_clear_on_exit;
-                debug_log!("[diag] toolbar: auto_clear_on_exit={}", s.auto_clear_on_exit);
-            }
-            None
+                s.clone()
+            };
+            debug_log!("[diag] toolbar: auto_clear_on_exit={}", next_settings.auto_clear_on_exit);
+            save_settings_to_disk(app, &next_settings);
+            (None, false)
         }
         "__mb_popup" => {
-            // target=_blank → 新标签打开（复用 popup 通道：白名单+频控在 open_popup_tab 内）
-            // 原页面保留：走 navigate_main_replace 恢复当前 tab 而不是留在命令页
             open_popup_tab(app, value);
-            None
+            (None, false)
         }
-        _ => None,
+        _ => (None, false),
     };
 
-    match target {
-        Some(url) => navigate_main_replace(app, &url),
-        // 没有页面变化时也要把页面还回来：协议命令页（about:blank?__mb_*）已经替换了原页面
-        None => {
+    match action {
+        (Some(url), push_new) => {
+            // 若分支内未显式 begin_linux_load（如 back/forward），在此统一绑定归属并初始化临时条目
+            {
+                let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+                let mut g = lock_pool(&pool);
+                let already_bound = matches!(&g.active_load, Some((id, _)) if g.active_tab_id == Some(*id));
+                if !already_bound {
+                    if let Some(id) = g.active_tab_id {
+                        g.begin_linux_load(id, &url, push_new);
+                    }
+                }
+            }
+            navigate_main_replace(app, &url);
+        }
+        (None, _) => {
+            let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+            {
+                let mut g = lock_pool(&pool);
+                if let Some(id) = g.active_tab_id {
+                    let cur = g.tab_url(id).unwrap_or_else(|| "about:blank".to_string());
+                    g.begin_linux_load(id, &cur, false);
+                }
+            }
             let url = active_tab_url(app);
             navigate_main_replace(app, &url);
         }
@@ -2559,6 +3002,75 @@ fn allow_download_event(url: &url::Url) -> bool {
     ok
 }
 
+/// 用于弹窗窗口 label 的原子序号（label 仅用于窗口标识，不授予任何 ACL 权限）
+static NEXT_POPUP_WINDOW_ID: AtomicI32 = AtomicI32::new(1);
+
+fn source_popup_host(pool: &Arc<Mutex<WebViewPool>>, tab_id: i32) -> String {
+    lock_pool(pool).tab_url(tab_id).unwrap_or_default()
+}
+
+/// 打开原生独立弹窗窗口（Tauri 官方 `NewWindowResponse::Create` 路径）：
+/// - `window_features(features)` 自动注入与来源 webview 共享的 `related_view`（Linux）/
+///   `environment`（Windows）/`target_configuration`（macOS）与弹窗尺寸位置，
+///   保证 `window.open()` 返回值非 null、`window.opener` 指向来源窗口、Cookie/Storage 与主窗口共享；
+/// - label 为 `popup-<n>` 而非 `main`：`capabilities/default.json` 只给 `windows: ["main"]` 授权，
+///   弹窗窗口内的远端页面**没有**任何自定义命令与窗口权限；
+/// - 生命周期跟随弹窗 OS 窗口：用户关闭窗口即销毁 WebView，无残留句柄与内存泄漏。
+/// 返回 None 时调用方应 Deny（已先过白名单/频控）。
+fn open_native_popup_window(
+    app: &AppHandle,
+    raw_url: &str,
+    source_url_hint: &str,
+    features: tauri::webview::NewWindowFeatures,
+) -> Option<tauri::WebviewWindow> {
+    let target = popup_target_allowed(raw_url)?;
+    if !popup_rate_limit_allow(source_url_hint, &target) {
+        return None;
+    }
+    let seq = NEXT_POPUP_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+    let label = format!("popup-{}", seq);
+    let popup_app = app.clone();
+
+    let allow_scripts = app_scripts_allowed_for(&target);
+    let mut builder = WebviewWindowBuilder::new(
+        app,
+        &label,
+        WebviewUrl::External("about:blank".parse().expect("about:blank 合法")),
+    )
+    .title("弹出窗口")
+    .user_agent(user_agent())
+    .window_features(features)
+    .on_navigation(|url| is_navigation_url_allowed(url) || url.as_str() == "about:blank")
+    .on_download(move |_webview, event| match event {
+        tauri::webview::DownloadEvent::Requested { url, .. } => allow_download_event(&url),
+        _ => true,
+    })
+    .on_new_window(move |url, features| {
+        let url_str = url.to_string();
+        if !native_popup_enabled() {
+            return NewWindowResponse::Deny;
+        }
+        match open_native_popup_window(&popup_app, &url_str, "", features) {
+            Some(w) => NewWindowResponse::Create { window: w },
+            None => NewWindowResponse::Deny,
+        }
+    });
+
+    if allow_scripts {
+        builder = builder.initialization_script(CTX_MENU_SCRIPT);
+    }
+    match builder.build() {
+        Ok(w) => {
+            debug_log!("[popup] opened native popup window label={} url={}", label, redact_url(&target));
+            Some(w)
+        }
+        Err(e) => {
+            debug_log!("[popup] failed to build native popup window: {}", e);
+            None
+        }
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(Arc::new(Mutex::new(WebViewPool::new())))
@@ -2593,12 +3105,51 @@ fn main() {
                     let allowed = is_app_url(&url_str, &app_prefixes) || is_navigation_url_allowed(url);
                     if !allowed {
                         debug_log!("[on_navigation] refused non-whitelist scheme url={}", redact_url(&url_str));
+                        return allowed;
+                    }
+                    // 弹窗窗口的 WebView 也经过 plugin：必须隔离，绝不让弹窗导航改写主窗口标签历史或工具栏状态
+                    if webview.label() != "main" {
+                        return allowed;
+                    }
+                    // Linux SPA hash 路由（location.hash 变化）不触发 load-changed，但会触发
+                    // decide-policy（NavigationAction）。实测（WebKitGTK 探针）hash 跳 url 的 path+query
+                    // 与当前页一致、仅 fragment 不同——就地更新当前标签 URL 并通知前端，不入新历史项。
+                    if cfg!(target_os = "linux") {
+                        let is_hash_only = {
+                            let pool = webview.app_handle().state::<Arc<Mutex<WebViewPool>>>();
+                            let g = lock_pool(&pool);
+                            if g.active_load.is_some() || url_str.starts_with("about:") || url_str.starts_with("tauri:") {
+                                false
+                            } else {
+                                g.active_tab_id
+                                    .and_then(|id| g.tab_url(id))
+                                    .map(|cur| !cur.starts_with("about:blank?") && urls_equivalent(&cur, &url_str) && cur != url_str)
+                                    .unwrap_or(false)
+                            }
+                        };
+                        if is_hash_only {
+                            let app = webview.app_handle().clone();
+                            let (emit_url, tab_id) = {
+                                let pool = app.state::<Arc<Mutex<WebViewPool>>>();
+                                let mut g = lock_pool(&pool);
+                                let id = g.active_tab_id.unwrap_or(0);
+                                if let Some(t) = g.tabs.get_mut(&id) {
+                                    t.update_hash_url(&url_str);
+                                }
+                                (url_str.clone(), id)
+                            };
+                            let _ = app.emit("browser://url-changed", UrlPayload { tab_id, url: emit_url });
+                        }
                     }
                     allowed
                 })
                 .on_page_load(move |webview, payload| {
                     debug_log!("[diag] toolbar: PLUGIN on_page_load event={:?} url={}", payload.event(), redact_url(payload.url().as_str()));
                     if !cfg!(target_os = "linux") {
+                        return;
+                    }
+                    // 只处理主窗口：原生弹窗窗口（popup-*）不注入 Linux DOM 工具栏、不记入主标签历史
+                    if webview.label() != "main" {
                         return;
                     }
                     let url = payload.url().as_str().to_string();
@@ -2655,50 +3206,17 @@ fn main() {
                     // 「不注入工具栏」由 inject_toolbar 内部的 app_scripts_allowed_for 统一豁免
                     match payload.event() {
                         PageLoadEvent::Started => {
-                            // 导航开始：写入临时历史条目（最终 URL 可能因重定向而不同）
+                            // wry 把 WebKit Committed 映射成 Started（一次 302 链有多次 Committed）。
+                            // 统一交给状态机合并进当前临时条目，不单独 emit（由 Finished 用最终 URL 同步）。
                             let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-                            let mut pool_guard = lock_pool(&pool);
-                            // 已有归属且 URL 一致 → 保持原归属（Rust 侧发起时已登记）
-                            let owner = match &pool_guard.pending_nav {
-                                Some((_, owner_url)) if urls_equivalent(owner_url, &url) => {
-                                    pool_guard.pending_nav.clone()
-                                }
-                                _ => pool_guard.active_tab_id.map(|id| (id, url.clone())),
-                            };
-                            if let Some((tab_id, _)) = owner {
-                                pool_guard.pending_nav = Some((tab_id, url.clone()));
-                                pool_guard.begin_navigation(tab_id, &url);
-                            }
+                            lock_pool(&pool).handle_linux_started(&url);
                         }
                         PageLoadEvent::Finished => {
-                            // 导航完成：用最终 URL 修正临时条目
                             let emit_payload = {
                                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                                 let mut pool_guard = lock_pool(&pool);
-                                // 归属标签：优先用登记的导航归属，避免标签切换后记到别的标签上
-                                let owner = pool_guard
-                                    .pending_nav
-                                    .as_ref()
-                                    .map(|(id, owner_url)| {
-                                        if urls_equivalent(owner_url, &url) {
-                                            Some(*id)
-                                        } else {
-                                            pool_guard.active_tab_id
-                                        }
-                                    })
-                                    .unwrap_or(pool_guard.active_tab_id);
-                                pool_guard.pending_nav = None;
-                                if url.starts_with("about:blank") {
-                                    // 欢迎页：不记入历史，保持 tab 当前 URL
-                                    None
-                                } else if let Some(tab_id) = owner {
-                                    pool_guard.finish_navigation(tab_id, &url);
-                                    Some(UrlPayload { tab_id, url: url.clone() })
-                                } else {
-                                    None
-                                }
+                                pool_guard.handle_linux_finished(&url)
                             };
-                            // emit 放在锁外执行
                             if let Some(payload) = emit_payload {
                                 let _ = app.emit("browser://url-changed", payload);
                             }
@@ -2736,13 +3254,24 @@ fn main() {
                     tauri::webview::DownloadEvent::Requested { url, .. } => allow_download_event(&url),
                     _ => true,
                 })
-                .on_new_window(move |url, _features| {
+                .on_new_window(move |url, features| {
                     let url_str = url.to_string();
-                    debug_log!("[on_new_window] url={}", redact_url(&url_str));
+                    debug_log!("[on_new_window] main url={}", redact_url(&url_str));
                     if cfg!(target_os = "linux") {
-                        // Linux: React 界面此时已不在，直接由 Rust 建 tab
-                        open_popup_tab(&popup_app, &url_str);
-                    } else {
+                        if !native_popup_enabled() {
+                            // 回滚路径：旧伪标签模式（不具 opener 语义）
+                            open_popup_tab(&popup_app, &url_str);
+                            return NewWindowResponse::Deny;
+                        }
+                        // Linux 原生弹窗窗口：共享主 WebView 的 related_view（同一 WebContext/Cookie 存储），
+                        // 保留 window.open 返回值与 window.opener。注意：Linux 主页面被替换后 DOM 工具栏
+                        // 不在弹窗窗口里，弹窗是带完整标题栏/菜单的独立 OS 窗口，用户可直接关闭。
+                        return match open_native_popup_window(&popup_app, &url_str, &active_tab_url(&popup_app), features) {
+                            Some(w) => NewWindowResponse::Create { window: w },
+                            None => NewWindowResponse::Deny,
+                        };
+                    }
+                    if !native_popup_enabled() {
                         let Some(target) = popup_target_allowed(&url_str) else {
                             return NewWindowResponse::Deny;
                         };
@@ -2752,15 +3281,20 @@ fn main() {
                         if let Some((token, nav_seq)) = issue_popup_token(&popup_app, &target) {
                             let pool = popup_app.state::<Arc<Mutex<WebViewPool>>>();
                             let active_id = lock_pool(&pool).active_tab_id;
+                            let source_url = active_tab_url(&popup_app);
                             if let Err(e) = popup_app.emit(
                                 "popup://request",
-                                PopupPayload { url: target, source_tab_id: active_id, nav_seq, token },
+                                PopupPayload { url: target, source_tab_id: active_id, source_url, nav_seq, token },
                             ) {
                                 debug_log!("[on_new_window] emit popup failed: {}", e);
                             }
                         }
+                        return NewWindowResponse::Deny;
                     }
-                    NewWindowResponse::Deny
+                    return match open_native_popup_window(&popup_app, &url_str, &active_tab_url(&popup_app), features) {
+                        Some(w) => NewWindowResponse::Create { window: w },
+                        None => NewWindowResponse::Deny,
+                    };
                 })
                 .build()?;
 
@@ -2888,7 +3422,7 @@ mod tests {
         build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
         generate_command_token, is_app_url, is_file_url, is_host_like, is_local_host,
         is_navigation_url_allowed, issue_command_nonces, js_string_literal, normalize_url_input,
-        parse_command, parse_command_token, parse_command_nonce, parse_settings_json,
+        parse_command, parse_command_token, parse_command_nonce, parse_settings_json, POPUP_IFRAME_SCRIPT,
         popup_rate_allow, popup_target_allowed, redact_url, scripts_allowed_for_url,
         urls_equivalent, PopUpRateState, TabState, WebViewPool, MAX_TABS, NONCE_BATCH_SIZE,
         POPUP_RATE_MAX_HOSTS, POPUP_RATE_MAX_PER_HOST, POPUP_RATE_MAX_TOTAL, POPUP_RATE_WINDOW,
@@ -2977,6 +3511,94 @@ mod tests {
         assert_eq!(normalize_url_input("localhost:3000"), "http://localhost:3000");
         assert_eq!(normalize_url_input("127.0.0.1:8080"), "http://127.0.0.1:8080");
         assert_eq!(normalize_url_input("192.168.1.10"), "http://192.168.1.10");
+    }
+
+    #[test]
+    fn normalize_local_subdomains_and_private_ranges() {
+        // RFC 6761 *.localhost 与 mDNS .local 走 http，伪造后缀 .localhost.evil.com 仍走 https
+        assert_eq!(normalize_url_input("app.localhost:3000"), "http://app.localhost:3000");
+        assert_eq!(normalize_url_input("nas.local:8080"), "http://nas.local:8080");
+        assert!(normalize_url_input("localhost.evil.com:3000").starts_with("https://"));
+        assert!(normalize_url_input("nas.local.evil.com").starts_with("https://"));
+        // IPv6 ULA fc00::/7 与 link-local fe80::/10
+        assert_eq!(normalize_url_input("[fd00::1]:8080"), "http://[fd00::1]:8080");
+        assert_eq!(normalize_url_input("[fe80::1]:8080"), "http://[fe80::1]:8080");
+        assert!(normalize_url_input("[fe00::1]:8080").starts_with("https://"));
+        assert!(normalize_url_input("[fec0::1]:8080").starts_with("https://"));
+        // CGNAT 100.64/10 与链路本地 169.254/16，注意上下边界不越界
+        assert_eq!(normalize_url_input("100.64.0.1"), "http://100.64.0.1");
+        assert_eq!(normalize_url_input("100.127.255.254"), "http://100.127.255.254");
+        assert_eq!(normalize_url_input("169.254.1.5:8080"), "http://169.254.1.5:8080");
+        assert!(normalize_url_input("100.63.255.255").starts_with("https://"));
+        assert!(normalize_url_input("100.128.0.1").starts_with("https://"));
+        // 带端口单标签内网名按内网主机处理，不外发 Google；无端口普通单词仍搜索
+        assert_eq!(normalize_url_input("nas:8080"), "http://nas:8080");
+        assert!(normalize_url_input("intranet").starts_with("https://www.google.com/search"));
+        assert!(!is_host_like("user name:8080"));
+    }
+
+    #[test]
+    fn iframe_popup_script_skips_prevent_default_for_opaque_origin() {
+        let pos_origin = POPUP_IFRAME_SCRIPT
+            .find("location.origin==='null'")
+            .expect("必须有 opaque origin 守卫");
+        let pos_prevent = POPUP_IFRAME_SCRIPT
+            .find("e.preventDefault()")
+            .expect("必须有 preventDefault");
+        assert!(pos_origin < pos_prevent, "opaque origin 守卫必须先于 preventDefault");
+    }
+
+    #[test]
+    fn tab_history_record_new_navigation_truncates_even_to_prev_url() {
+        // 显式新导航 A→B 再主动导航 A 是真实新导航：必须压栈并截断前向分支（不能用相邻 URL 猜后退）
+        let mut tab = TabState::new("https://a.com");
+        tab.record("https://b.com");
+        tab.record("https://a.com");
+        assert_eq!(tab.history, vec!["https://a.com", "https://b.com", "https://a.com"]);
+        assert_eq!(tab.history_index, 2);
+        assert!(!tab.can_forward());
+    }
+
+    #[test]
+    fn tab_history_hash_url_updates_in_place() {
+        let mut tab = TabState::new("https://a.com/page");
+        tab.update_hash_url("https://a.com/page#/route1?code=x");
+        assert_eq!(tab.history.len(), 1);
+        assert_eq!(tab.url, "https://a.com/page#/route1?code=x");
+        assert_eq!(tab.history[0], "https://a.com/page#/route1?code=x");
+    }
+
+    #[test]
+    fn linux_redirect_chain_merges_into_single_history_entry() {
+        let mut pool = WebViewPool::new();
+        pool.insert_tab_only(1, "https://start.example");
+        pool.begin_linux_load(1, "https://sso.example/r1", true);
+        // 模拟 wry Committed→Started：/r1 → /r2 → /final?code=abc 三次 Started 只压一次栈
+        pool.handle_linux_started("https://sso.example/r1");
+        pool.handle_linux_started("https://sso.example/r2");
+        pool.handle_linux_started("https://sso.example/final?code=abc");
+        assert!(pool.handle_linux_finished("https://sso.example/final?code=abc").is_some());
+        let t = &pool.tabs[&1];
+        assert_eq!(t.history, vec!["https://start.example", "https://sso.example/final?code=abc"]);
+        assert_eq!(t.history_index, 1);
+        // 后退回到 https://start.example 而非 /r1（不会重跑 302 消费 code）
+        assert_eq!(pool.go_back(1).as_deref(), Some("https://start.example"));
+    }
+
+    #[test]
+    fn linux_switch_tab_during_slow_load_does_not_corrupt_other_tab() {
+        let mut pool = WebViewPool::new();
+        pool.insert_tab_only(1, "https://a.example/slow");
+        pool.insert_tab_only(2, "https://b.example/");
+        // A 发起慢加载未完成，用户切到 B
+        pool.begin_linux_load(1, "https://a.example/slow", true);
+        pool.handle_linux_started("https://a.example/slow");
+        pool.begin_linux_load(2, "https://b.example/", false);
+        // A 的迟到 Finished 到达：只归到标签 1，不改写标签 2 的历史或 URL
+        assert!(pool.handle_linux_finished("https://a.example/slow").is_none());
+        assert_eq!(pool.tabs[&2].url, "https://b.example/");
+        assert_eq!(pool.tabs[&2].history, vec!["https://b.example/"]);
+        assert_eq!(pool.tabs[&1].url, "https://a.example/slow");
     }
 
     #[test]

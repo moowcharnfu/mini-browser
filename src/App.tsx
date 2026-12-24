@@ -12,6 +12,7 @@ import {
     pickNextActiveTab,
     pushHistory,
     redactUrl,
+    urlsEquivalent,
 } from './utils/tab';
 
 const hasTauriIpc = '__TAURI_INTERNALS__' in window;
@@ -281,13 +282,17 @@ export default function App() {
         if (tab && tab.historyIndex > 0) {
             const fromIndex = tab.historyIndex;
             try {
-                await invoke('go_back_tab', { tabId });
+                const targetUrl = await invoke<string | null>('go_back_tab', { tabId });
                 setTabs((prev) =>
-                    prev.map((t) =>
-                        t.id === tabId && t.historyIndex === fromIndex
-                            ? { ...t, historyIndex: t.historyIndex - 1 }
-                            : t,
-                    ),
+                    prev.map((t) => {
+                        if (t.id !== tabId || t.historyIndex !== fromIndex) return t;
+                        // Rust 返回目标 URL 时按 URL 对齐游标（与 Rust 栈一致），否则退化为游标 -1
+                        if (targetUrl) {
+                            const idx = t.history.findIndex((h) => h === targetUrl || urlsEquivalent(h, targetUrl));
+                            if (idx >= 0) return { ...t, historyIndex: idx };
+                        }
+                        return { ...t, historyIndex: t.historyIndex - 1 };
+                    }),
                 );
             } catch {
                 console.error('[diag] goBack failed');
@@ -301,13 +306,16 @@ export default function App() {
         if (tab && tab.historyIndex < tab.history.length - 1) {
             const fromIndex = tab.historyIndex;
             try {
-                await invoke('go_forward_tab', { tabId });
+                const targetUrl = await invoke<string | null>('go_forward_tab', { tabId });
                 setTabs((prev) =>
-                    prev.map((t) =>
-                        t.id === tabId && t.historyIndex === fromIndex
-                            ? { ...t, historyIndex: t.historyIndex + 1 }
-                            : t,
-                    ),
+                    prev.map((t) => {
+                        if (t.id !== tabId || t.historyIndex !== fromIndex) return t;
+                        if (targetUrl) {
+                            const idx = t.history.findIndex((h) => h === targetUrl || urlsEquivalent(h, targetUrl));
+                            if (idx >= 0) return { ...t, historyIndex: idx };
+                        }
+                        return { ...t, historyIndex: t.historyIndex + 1 };
+                    }),
                 );
             } catch {
                 console.error('[diag] goForward failed');
@@ -403,10 +411,10 @@ export default function App() {
 
     // Listen for popup requests from content webviews (window.open / target=_blank)
     // payload 携带来源标签 source_tab_id、导航序号 nav_seq 与一次性 token；
-    // 来源标签已关闭（不在 tabsRef 中）时直接丢弃迟到弹窗，避免已关页面继续开新标签
+    // 来源标签已关闭或来源页面已跳转到其他文档（迟到旧页面弹窗）时丢弃，避免已离开页面继续开新标签
     useEffect(() => {
-        const unlisten = listen<{ url: string; source_tab_id?: number | null; nav_seq?: number; token?: string }>('popup://request', (e) => {
-            const { url, source_tab_id, token } = e.payload;
+        const unlisten = listen<{ url: string; source_tab_id?: number | null; source_url?: string; nav_seq?: number; token?: string }>('popup://request', (e) => {
+            const { url, source_tab_id, source_url, token } = e.payload;
             if (!isPopupUrlAllowed(url)) {
                 console.warn('[diag] popup refused (scheme not allowed): ' + redactUrl(url));
                 return;
@@ -416,8 +424,16 @@ export default function App() {
                 console.warn('[diag] popup refused (missing one-time token)');
                 return;
             }
-            if (source_tab_id != null && !tabsRef.current.some((t) => t.id === source_tab_id)) {
-                return; // 来源标签已不存在 → 迟到弹窗丢弃
+            if (source_tab_id != null) {
+                const srcTab = tabsRef.current.find((t) => t.id === source_tab_id);
+                if (!srcTab) {
+                    return; // 来源标签已不存在 → 迟到弹窗丢弃
+                }
+                // 若签发时的来源文档 URL 已知且当前标签已跳到不同文档（非仅 hash 差异），判定为旧文档迟到弹窗
+                if (source_url && !urlsEquivalent(srcTab.url, source_url)) {
+                    console.info('[diag] popup refused (stale source navigation): nav_seq=' + (e.payload.nav_seq ?? 0));
+                    return;
+                }
             }
             void newTab(url, token);
         });
@@ -945,7 +961,7 @@ export default function App() {
                     <div style={{ width: 14, height: 14, borderRadius: '50%', background: '#fff', position: 'absolute', top: 2, left: settings.auto_clear_on_exit ? 16 : 2, transition: 'left 0.15s' }} />
                   </div>
                 </div>
-                <button data-testid="clear-cache" onClick={handleClearCache} style={{ padding: '4px 10px', border: 'none', borderRadius: 5, background: clearFeedback === 'done' ? '#22c55e' : '#6366f1', color: '#fff', fontSize: 11, cursor: 'pointer', opacity: clearFeedback === 'clearing' ? 0.7 : 1 }}>{clearFeedback === 'done' ? '✓ 已清除' : clearFeedback === 'clearing' ? '清除中...' : '清除缓存'}</button>
+                <button data-testid="clear-cache" title="清除缓存与 Cookie 等全部浏览数据（会退出登录）" onClick={handleClearCache} style={{ padding: '4px 10px', border: 'none', borderRadius: 5, background: clearFeedback === 'done' ? '#22c55e' : '#6366f1', color: '#fff', fontSize: 11, cursor: 'pointer', opacity: clearFeedback === 'clearing' ? 0.7 : 1 }}>{clearFeedback === 'done' ? '✓ 已清除' : clearFeedback === 'clearing' ? '清除中...' : '清除浏览数据'}</button>
               </div>
             )}
 

@@ -83,6 +83,12 @@ export function pushHistory(
     url: string,
 ): { history: string[]; historyIndex: number } {
     if (history[historyIndex] !== undefined && urlsEquivalent(history[historyIndex], url)) {
+        // 同 path+query 仅 fragment 变化（SPA hash 路由）：就地更新当前条目 URL 保留 hash，不新增历史
+        if (history[historyIndex] !== url) {
+            const nextHistory = [...history];
+            nextHistory[historyIndex] = url;
+            return { history: nextHistory, historyIndex };
+        }
         return { history, historyIndex };
     }
     if (

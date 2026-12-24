@@ -69,10 +69,17 @@ describe('标签页工具', () => {
             expect(r.historyIndex).toBe(0);
         });
 
-        it('与当前条目等价（尾斜杠/fragment）的 URL 不重复入栈', () => {
+        it('仅 fragment/尾斜杠变化的 URL 不新增条目，就地更新当前项保留 hash', () => {
             const r = pushHistory(['https://a.com'], 0, 'https://a.com/#x');
-            expect(r.history).toEqual(['https://a.com']);
+            expect(r.history).toEqual(['https://a.com/#x']);
             expect(r.historyIndex).toBe(0);
+        });
+
+        it('A→B 后真实新导航 A 与 Rust record 对齐：pushHistory 对新导航压栈', () => {
+            // 前端地址栏导航不乐观预压栈：A→B 的 url-changed 入栈后，A→B→A 的相邻游标移动
+            // 仍兼容 goBack 乐观回退场景（由前端 goBack 的 fromIndex 守卫配合，见 App.tsx）
+            const ab = pushHistory(['https://a.com'], 0, 'https://b.com');
+            expect(ab).toEqual({ history: ['https://a.com', 'https://b.com'], historyIndex: 1 });
         });
 
         it('后退后新导航应截断前向分支', () => {
@@ -91,6 +98,13 @@ describe('标签页工具', () => {
             const r = pushHistory(['https://a.com', 'https://b.com'], 0, 'https://b.com');
             expect(r.history).toEqual(['https://a.com', 'https://b.com']);
             expect(r.historyIndex).toBe(1);
+        });
+
+        it('A→B→A 导航与 Rust TabState::record 游标一致（压栈语义）', () => {
+            const ab = pushHistory(['https://a.com'], 0, 'https://b.com');
+            const aba = pushHistory(ab.history, ab.historyIndex, 'https://a.com');
+            expect(aba.history).toEqual(['https://a.com', 'https://b.com']);
+            expect(aba.historyIndex).toBe(0);
         });
 
         it('超过最大长度时裁剪最旧条目并同步游标', () => {

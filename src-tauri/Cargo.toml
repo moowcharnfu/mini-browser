@@ -23,6 +23,19 @@ getrandom = "0.3"
 [target.'cfg(target_os = "linux")'.dependencies]
 webkit2gtk = { version = "2.0", features = ["v2_16"] }
 
+# 以下原生依赖用于把 wry 默认写死为空闭包的 clear_all_browsing_data 换成带真实完成回调的原生调用
+# （WKWebsiteDataStore::removeDataOfTypes / WebView2 Profile2::ClearBrowsingDataAll），
+# 让「清数据→刷新/退出」严格在原生删除完成后执行。版本与 Cargo.lock 传递依赖一致，不引入新版本。
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+webview2-com = "0.38"
+windows-core = "0.61"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
