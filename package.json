@@ -8,6 +8,7 @@
     "preview": "vite preview --port 1421 --strictPort",
     "build": "npm run typecheck && vite build",
     "typecheck": "tsc --noEmit",
+    "sync-version": "node scripts/sync-version.mjs",
     "tauri": "tauri",
     "test": "npm run test:unit && npm run test:e2e",
     "test:unit": "vitest run",

@@ -118,6 +118,11 @@ jobs:
         working-directory: ./
         run: npm ci
 
+      - name: Sync version from git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        working-directory: ./
+        run: node scripts/sync-version.mjs "${GITHUB_REF_NAME}"
+
       - name: Run Type Check and Unit Tests
         working-directory: ./
         run: |
