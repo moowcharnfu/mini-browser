@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSCameraUsageDescription</key>
+	<string>Mini Browser 需要访问摄像头以支持您主动允许的视频通话与拍摄功能。</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Mini Browser 需要访问麦克风以支持您主动允许的语音通话与录音功能。</string>
+</dict>
+</plist>

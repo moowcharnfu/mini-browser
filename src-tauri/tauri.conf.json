@@ -19,7 +19,9 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
-    "macOS": {}
+    "macOS": {
+      "entitlements": "Entitlements.plist"
+    }
   },
   "app": {
     "windows": [

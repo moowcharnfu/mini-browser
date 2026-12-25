@@ -123,7 +123,7 @@ Mini Browser 按平台分两条**页面渲染路径**（外加三平台共同的
 - 坐标直接使用 viewport 坐标（`getBoundingClientRect()`），无需屏幕坐标转换
 - 内容 div 使用 CSS `margin` + `border` + `border-radius` 实现留白效果
 - 标签切换时 `webview.hide()`/`webview.show()` + 重设位置
-- LRU 淘汰：最多保留 3 个 webview（含当前活跃标签），超限销毁最久未使用的（销毁前先显式 `close_devtools()`）
+- LRU 淘汰：默认阈值 10（与 `MAX_TABS=10` 相等，默认配置下不触发淘汰）；设置环境变量 `MINI_BROWSER_LRU_THRESHOLD=3` 时最多保留 3 个 webview（含当前活跃标签），超限销毁最久未使用的（销毁前先显式 `close_devtools()`）
 
 ### Linux (Ubuntu/WebKitGTK)：工具栏注入方案
 
@@ -132,13 +132,22 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
 - **不创建子 webview**，只有一个主 webview 直接显示页面；React 界面在首次导航后即被页面替换
 - 工具栏通过 `tauri::plugin::Builder::on_page_load` 注入，并有 **2 秒周期的兜底重注入线程**
   （部分站点 load 事件不触发 Finished；页面自行清空 body 时也能自愈）。注入入口统一为
-  `inject_toolbar(app, page_url)`，URL 由调用点显式传入，scheme 分级也在此判定
+  `inject_toolbar(app, page_url, force)`，URL 由调用点显式传入，scheme 分级也在此判定；
+  非强制调用会按标签/设置/URL 签名短路，状态未变时不重发 nonce、不重复 eval
 - 所有 tab 操作通过 URL 参数传递（不用 IPC）：
   `__mb_nav/__mb_back/__mb_forward/__mb_switch/__mb_close/__mb_new/__mb_devtools/__mb_clear_cache/__mb_autoclear/__mb_popup`
-  （均需附带会话 token `__mb_t` 和一次性 nonce `__mb_n`，见「安全机制」）
+  （均需附带会话 token `__mb_t` 和一次性 nonce `__mb_n`，见「安全机制」）。Linux 在插件 `on_navigation`
+  阶段拦截并返回 `false` 取消 `about:blank` 加载（当前页面不卸载），经一次性 nonce 校验后投递到单条 FIFO
+  工作线程 `handle_linux_command` 执行；`on_page_load` 仅作未触发 `on_navigation` 时的兜底（依赖 nonce 原子消费防重）。
+  纯旁路命令（开发者工具、退出自动清除开关、关闭非当前标签）只重注入工具栏 DOM，**不再刷新当前网页**；
+  清缓存命令先跳 `about:blank` 停页、同步等待原生清理完成后再恢复当前 URL。`on_navigation` 同时拒绝非精确
+  `about:blank` 的 `about:*` 协议跳板 URL。
+- macOS / Windows 的 `browser://url-changed` 事件携带 Rust 权威 `history` / `history_index` 快照，
+  前端 `applyHistorySnapshot` 直接应用，不再用 `pushHistory` 猜测后退/前进；后退/前进按钮按
+  `historyIndex` 真实禁用，`about:blank` 导航关闭子 webview 由主窗口承接。
 - 历史由 Rust 侧按标签维护（`TabState`：`history` 栈 + 游标），不依赖 webview 全局历史——
   避免协议跳转残留导致后退死循环、以及多标签共用一个 webview 时的历史串台
-- 导航归属用 `pending_nav` 绑定：页面加载事件到达时可能已切换标签，按归属标签记账
+- 导航归属用 `active_load`（配合 `interrupted_loads`）绑定：页面加载事件到达时可能已切换标签，按归属标签记账
 - 状态每次注入时作为闭包局部参数 `__mb_toolbar_state` 传给工具栏脚本（**不写入 window**，标签 URL 已去掉 query/fragment），脚本按签名比对决定是否重建
 - Tab ID 使用 Rust 原子计数器（起始 1000，避免与 React IPC ID 冲突）
 - 应用自身页面（dev server / 自定义协议）按精确 URL 前缀识别，避免把 `localhost:PORT` 本地站点误判
@@ -150,7 +159,10 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   即可伪造命令。因此每条命令必须携带会话 token（`__mb_t`，CSPRNG 128 位随机值，常量时间比较）与
   **一次性 nonce**（`__mb_n`，每次注入下发一批闭包内池，Rust 端 `consume_command_nonce` 原子消费）：
   即使页面拿到完整命令 URL 重放第二次也会被拒绝。token/nonce/state 均不写入 `window` 全局。
-  校验失败 → 拒绝命令并把页面还回当前标签。熵源不可用时 token 为 `None`，校验**恒失败**（fail-closed）。
+  Rust 端 nonce 池容量上限 `MAX_PENDING_NONCES=512`（每批 `NONCE_BATCH_SIZE=32`），满池时按 FIFO 驱逐
+  最旧未消费项腾位，`issue_command_nonces` 每次必定签发独立新 nonce，杜绝满池后返回空批次导致命令静默失效。
+  校验失败 → 取消该次导航（不离开当前页）；旁路命令不再触发当前页 `location.replace` 恢复，因此不会把页面回退到旧状态。
+  熵源不可用时 token 为 `None`，校验**恒失败**（fail-closed）。
 - **合成事件防护（Linux 注入 UI）**：token 只防「URL 伪造」，不防页面脚本驱动工具栏 DOM。
   因此注入工具栏与右键菜单的命令回调统一校验 `e.isTrusted`（拒绝 `element.click()` /
   `dispatchEvent` 合成事件），只用 `addEventListener` 绑定（不把命令闭包暴露为 `.onclick` 属性），
@@ -201,7 +213,13 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
 - **日志脱敏**：URL 进入日志前统一 `redact_url()`（截断 query/fragment、UTF-8 字符边界处限长 120 字节），
   不打印完整 `tabs_json` 与命令 `value`；前端对应 `redactUrl()`。调试日志由 `debug_log!` 宏限定为 debug 构建才输出。
 - **下载、拖拽与粘贴防线**：所有 WebView（主窗口与子 webview）的 `on_download` 只放行 http/https，
-  并拦截 `exe`/`msi`/`bat`/`cmd`/`ps1`/`sh`/`vbs`/`jar`/`dmg`/`appimage` 等可执行或脚本扩展名（当前无下载确认弹窗 UI）；
+  并同时拦截 URL path 与最终落盘 `destination.file_name()` 上 `exe`/`msi`/`bat`/`cmd`/`ps1`/`sh`/`vbs`/`jar`/`dmg`/`appimage` 等
+  可执行或脚本扩展名（防 `download?id=1` 配 `Content-Disposition: filename=x.exe` 绕过，仍保留百分号解码；当前无下载确认弹窗 UI）；
+  macOS 摄像头/麦克风权限由替换 `WryWebViewUIDelegate` 的 `requestMediaCapturePermissionForOrigin` IMP 返回
+  `WKPermissionDecision::Prompt`（交还系统 TCC 原生弹窗询问，替代 wry 默认直接 `Grant`），并在 `src-tauri/Info.plist`
+  声明 `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`、在 `src-tauri/Entitlements.plist`（经 `tauri.conf.json`
+  `bundle.macOS.entitlements` 关联）声明 Hardened Runtime 下必需的 `com.apple.security.device.camera` 与
+  `com.apple.security.device.audio-input`（修改后首次请求可能需重启应用生效）；
   页面默认拖拽落盘导航（drop 链接/文件替换当前页）被显式阻止；地址栏粘贴内容剥除换行与控制字符并限长 2048。
 - **标签关闭一致性（macOS / Windows 子 webview）**：`close_tab` 先调用子 webview `close()`，失败直接返回错误、
   不修改 Rust pool；前端收到失败后保留标签与配额计数，保证前后端状态一致。新建/切换/关闭的前端生命周期操作
@@ -215,8 +233,10 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   才置位退出信号（删除已落盘），另保留 5 秒超时兜底（超时强制退出则不受落盘保证）。
   工作线程等待原生回调使用 `recv_timeout(4s)`（超时释放互斥标记不永久占用），手动清理与退出清理通过
   `BROWSING_DATA_CLEARING` 互斥标记串行执行（RAII 保证复位）。
-  **macOS / Windows** 的 tauri/wry 接口未暴露完成回调，信号仍在 `clear_all_browsing_data()` 调用返回后置位，
-  存在原生异步落盘的残余窗口（未闭环项，需平台专属原生回调才能完全闭合）。
+  **macOS / Windows** 手动清理同样走原生完成回调（`WKWebsiteDataStore::removeDataOfTypes` / WebView2
+  `ICoreWebView2Profile2::ClearBrowsingDataAll`）并 `recv_timeout` 等待后才 reload 当前活跃标签与返回成功；
+  前端按钮防连点、弹出确认框并在完成或失败（含互斥占用、超时未完成）后显示结果反馈。若原生回调超时（>4s），
+  任务释放互斥并继续流程，原生侧是否最终落盘完成属未闭环残余窗口（未在本地真机验证）。
 
 技术栈：React + TypeScript + Vite（前端），Tauri v2 + Rust（后端），系统原生 WebView（WebKit / WebView2 / WebKitGTK）
 

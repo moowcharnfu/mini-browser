@@ -5,6 +5,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
     Tab,
     MAX_TABS,
+    applyHistorySnapshot,
     defaultTab,
     deriveTabTitle,
     isBlankUrl,
@@ -24,6 +25,9 @@ const isLinux = navigator.userAgent.includes('Linux');
 
 const TABBAR_HEIGHT = 36;
 const TOOLBAR_HEIGHT = 44;
+const LOADING_TIMEOUT_MS = 15000;
+
+type ClearFeedback = 'idle' | 'clearing' | 'done' | 'error';
 
 export default function App() {
     const [tabs, setTabs] = useState<Tab[]>([]);
@@ -31,7 +35,9 @@ export default function App() {
     const [loading, setLoading] = useState(false);
     const [settingsPanelOpen, setSettingsPanelOpen] = useState(false);
     const [settings, setSettings] = useState({ auto_clear_on_exit: false });
-    const [clearFeedback, setClearFeedback] = useState<'idle' | 'clearing' | 'done'>('idle');
+    const [clearFeedback, setClearFeedback] = useState<ClearFeedback>('idle');
+    const [actionNotice, setActionNotice] = useState('');
+    const [autoClearSaving, setAutoClearSaving] = useState(false);
 
     const activeTab = tabs.find((t) => t.id === activeTabId);
 
@@ -42,6 +48,10 @@ export default function App() {
     const contentRef = useRef<HTMLDivElement>(null);
     const addressInputRef = useRef<HTMLInputElement>(null);
     const loadingTabsRef = useRef<Set<number>>(new Set());
+    const loadingTimeoutsRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+    const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const clearInFlightRef = useRef(false);
+    const settingsInFlightRef = useRef(false);
     // 在途关闭的标签：closeTab 的并发互斥（invoke 往返期间防重复递减计数）
     const closingTabsRef = useRef<Set<number>>(new Set());
     // 单调递增切换/导航序号：旧异步操作晚返回时识别自己已过期，避免旧结果覆盖新状态
@@ -58,14 +68,35 @@ export default function App() {
     const tabCountRef = useRef(1);
 
     const markTabLoading = useCallback((tabId: number, value: boolean) => {
+        const timeouts = loadingTimeoutsRef.current;
+        const prev = timeouts.get(tabId);
+        if (prev) {
+            clearTimeout(prev);
+            timeouts.delete(tabId);
+        }
         if (value) {
             loadingTabsRef.current.add(tabId);
+            // 手动标记 loading 也必须有超时兜底：一旦异步任务 stale 提前返回或页面 Started 丢失，进度条不会永久卡死
+            timeouts.set(tabId, setTimeout(() => {
+                timeouts.delete(tabId);
+                loadingTabsRef.current.delete(tabId);
+                if (tabId === activeTabIdRef.current) setLoading(false);
+            }, LOADING_TIMEOUT_MS));
         } else {
             loadingTabsRef.current.delete(tabId);
         }
         if (tabId === activeTabIdRef.current) {
             setLoading(value);
         }
+    }, []);
+
+    const showNotice = useCallback((message: string) => {
+        if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
+        setActionNotice(message);
+        noticeTimerRef.current = setTimeout(() => {
+            noticeTimerRef.current = null;
+            setActionNotice('');
+        }, 3000);
     }, []);
 
     // 单调分配标签 id，避免并发新建（多个 popup 同 tick 到达）读到同一份陈旧 tabsRef 生成重复 id
@@ -78,15 +109,17 @@ export default function App() {
 
     // Listen for URL changes from content webviews
     useEffect(() => {
-        const unlisten = listen<{ tab_id: number; url: string }>('browser://url-changed', (e) => {
-            const { tab_id, url } = e.payload;
+        const unlisten = listen<{ tab_id: number; url: string; history?: string[]; history_index?: number }>('browser://url-changed', (e) => {
+            const { tab_id, url, history: snapshotHistory, history_index: snapshotIndex } = e.payload;
             // 用户正在编辑当前标签的地址栏时，不用页面回传的 URL 覆盖输入内容
             const editing = tab_id === activeTabIdRef.current
                 && document.activeElement === addressInputRef.current;
             setTabs((prev) =>
                 prev.map((t) => {
                     if (t.id !== tab_id) return t;
-                    const next = pushHistory(t.history, t.historyIndex, url);
+                    const next = snapshotHistory !== undefined
+                        ? applyHistorySnapshot(t, snapshotHistory, snapshotIndex)
+                        : pushHistory(t.history, t.historyIndex, url);
                     return {
                         ...t,
                         url,
@@ -104,8 +137,6 @@ export default function App() {
     // Listen for loading state
     // 加载超时兜底：部分站点 Started 后 Finished 不触发（或被页面脚本阻断），
     // 进度条会永久显示——15s 无结束事件强制复位该标签的 loading
-    const LOADING_TIMEOUT_MS = 15000;
-    const loadingTimeoutsRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
     useEffect(() => {
         const unlisten = listen<{ tab_id: number; loading: boolean }>('browser://loading', (e) => {
             const { tab_id, loading: isLoading } = e.payload;
@@ -137,6 +168,7 @@ export default function App() {
             unlisten.then((f) => f()).catch(() => console.error('[diag] unlisten failed'));
             loadingTimeoutsRef.current.forEach((t) => clearTimeout(t));
             loadingTimeoutsRef.current.clear();
+            if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
         };
     }, []);
 
@@ -228,6 +260,13 @@ export default function App() {
     // 回退激活在 updater 外判定（用 ref 快照），setActiveTabId 不放进 setTabs updater——
     // updater 必须是纯函数，内含 setState 在 StrictMode 双调用下会执行两次
     const rollbackNewTab = useCallback((id: number) => {
+        const timer = loadingTimeoutsRef.current.get(id);
+        if (timer) {
+            clearTimeout(timer);
+            loadingTimeoutsRef.current.delete(id);
+        }
+        navSeqRef.current.delete(id);
+        loadingTabsRef.current.delete(id);
         const wasActive = activeTabIdRef.current === id;
         setTabs((prev) => prev.filter((t) => t.id !== id));
         if (wasActive) {
@@ -249,83 +288,85 @@ export default function App() {
         const seq = (navSeqRef.current.get(tabId) ?? 0) + 1;
         navSeqRef.current.set(tabId, seq);
         const isLatest = () => navSeqRef.current.get(tabId) === seq;
-        try {
-            // Linux: 主 webview 直接导航，无需 ensureWebview
-            if (!isLinux) {
-                await ensureWebview(tabId, undefined, false, () => !isLatest());
-                if (!isLatest()) return;
+        const switchSeqAtStart = switchSeqRef.current;
+        const lifecycleGenAtStart = lifecycleGenRef.current;
+        const isStale = () =>
+            !isLatest()
+            || switchSeqRef.current !== switchSeqAtStart
+            || lifecycleGenRef.current !== lifecycleGenAtStart;
+        await enqueueLifecycle(async () => {
+            try {
+                // 排队期间用户已切走标签或新建标签：不再执行会拉回旧标签激活的 ensureWebview / 导航
+                if (isStale()) {
+                    if (isLatest()) markTabLoading(tabId, false);
+                    return;
+                }
+                // Linux: 主 webview 直接导航，无需 ensureWebview
+                if (!isLinux) {
+                    await ensureWebview(tabId, undefined, false, isStale);
+                    if (isStale()) {
+                        // 排队/重建期间被切标签或新建标签打断且尚未发起导航：必须复位 loading，否则切回后进度条卡死
+                        if (isLatest()) markTabLoading(tabId, false);
+                        return;
+                    }
+                }
+                await invoke('navigate_to_url', { tabId, url: raw });
+            } catch {
+                // 导航失败（如达到标签上限）必须复位 loading，否则进度条永久显示
+                console.error('[diag] navigate failed');
+                if (isLatest()) markTabLoading(tabId, false);
             }
-            await invoke('navigate_to_url', { tabId, url: raw });
-        } catch {
-            // 导航失败（如达到标签上限）必须复位 loading，否则进度条永久显示
-            console.error('[diag] navigate failed');
-            if (isLatest()) markTabLoading(tabId, false);
-        }
-    }, [ensureWebview, markTabLoading]);
+        });
+    }, [ensureWebview, markTabLoading, enqueueLifecycle]);
 
     const reload = useCallback(async () => {
         const tabId = activeTabIdRef.current;
         const tab = tabsRef.current.find((t) => t.id === tabId);
         if (!tab || isBlankUrl(tab.url)) return;
         markTabLoading(tabId, true);
-        try {
-            await invoke('reload_tab', { tabId });
-        } catch {
-            console.error('[diag] reload failed');
-            markTabLoading(tabId, false);
-        }
-    }, [markTabLoading]);
+        await enqueueLifecycle(async () => {
+            try {
+                await invoke('reload_tab', { tabId });
+            } catch {
+                console.error('[diag] reload failed');
+                markTabLoading(tabId, false);
+            }
+        });
+    }, [markTabLoading, enqueueLifecycle]);
 
+    // 游标与历史栈完全由 Rust 维护，go_back_tab/go_forward_tab 移动游标后会通过 browser://url-changed 下发权威快照。
+    // 这里不做乐观 findIndex 猜测，避免重复 URL 时跳到最早条目或与 Rust 快照交错覆盖。
     const goBack = useCallback(async () => {
         const tabId = activeTabIdRef.current;
         const tab = tabsRef.current.find((t) => t.id === tabId);
         if (tab && tab.historyIndex > 0) {
-            const fromIndex = tab.historyIndex;
-            try {
-                const targetUrl = await invoke<string | null>('go_back_tab', { tabId });
-                setTabs((prev) =>
-                    prev.map((t) => {
-                        if (t.id !== tabId || t.historyIndex !== fromIndex) return t;
-                        // Rust 返回目标 URL 时按 URL 对齐游标（与 Rust 栈一致），否则退化为游标 -1
-                        if (targetUrl) {
-                            const idx = t.history.findIndex((h) => h === targetUrl || urlsEquivalent(h, targetUrl));
-                            if (idx >= 0) return { ...t, historyIndex: idx };
-                        }
-                        return { ...t, historyIndex: t.historyIndex - 1 };
-                    }),
-                );
-            } catch {
-                console.error('[diag] goBack failed');
-            }
+            await enqueueLifecycle(async () => {
+                try {
+                    await invoke<string | null>('go_back_tab', { tabId });
+                } catch {
+                    console.error('[diag] goBack failed');
+                }
+            });
         }
-    }, []);
+    }, [enqueueLifecycle]);
 
     const goForward = useCallback(async () => {
         const tabId = activeTabIdRef.current;
         const tab = tabsRef.current.find((t) => t.id === tabId);
         if (tab && tab.historyIndex < tab.history.length - 1) {
-            const fromIndex = tab.historyIndex;
-            try {
-                const targetUrl = await invoke<string | null>('go_forward_tab', { tabId });
-                setTabs((prev) =>
-                    prev.map((t) => {
-                        if (t.id !== tabId || t.historyIndex !== fromIndex) return t;
-                        if (targetUrl) {
-                            const idx = t.history.findIndex((h) => h === targetUrl || urlsEquivalent(h, targetUrl));
-                            if (idx >= 0) return { ...t, historyIndex: idx };
-                        }
-                        return { ...t, historyIndex: t.historyIndex + 1 };
-                    }),
-                );
-            } catch {
-                console.error('[diag] goForward failed');
-            }
+            await enqueueLifecycle(async () => {
+                try {
+                    await invoke<string | null>('go_forward_tab', { tabId });
+                } catch {
+                    console.error('[diag] goForward failed');
+                }
+            });
         }
-    }, []);
+    }, [enqueueLifecycle]);
 
     const newTab = useCallback(async (url?: string, popupToken?: string) => {
         if (tabCountRef.current >= MAX_TABS) {
-            console.warn('[diag] newTab: reached MAX_TABS', MAX_TABS);
+            showNotice(`已达到最大标签数量（${MAX_TABS} 个）`);
             return;
         }
         tabCountRef.current += 1;
@@ -389,7 +430,21 @@ export default function App() {
                             }
                         }
                     }
-                } else if (!isLinux) {
+                } else if (isLinux) {
+                    // Linux 空白标签也必须同步到 Rust 池：首航后 React UI 被页面替换，工具栏标签列表完全来自 Rust 池，
+                    // 不同步会导致空白标签在首航后静默消失、无法切换/关闭
+                    const el = contentRef.current;
+                    const rect = el?.getBoundingClientRect();
+                    await invoke('create_tab', {
+                        tabId: id,
+                        url: tab.url,
+                        x: Math.round(rect?.left ?? 0),
+                        y: Math.round(rect?.top ?? 0),
+                        width: Math.round(rect?.width ?? 1200),
+                        height: Math.round(rect?.height ?? 800),
+                        popupToken: null,
+                    });
+                } else {
                     await ensureWebview(id, tab);
                 }
             } catch {
@@ -407,7 +462,7 @@ export default function App() {
                 }
             }
         });
-    }, [ensureWebview, markTabLoading, allocateTabId, rollbackNewTab, enqueueLifecycle]);
+    }, [ensureWebview, markTabLoading, allocateTabId, rollbackNewTab, enqueueLifecycle, showNotice]);
 
     // Listen for popup requests from content webviews (window.open / target=_blank)
     // payload 携带来源标签 source_tab_id、导航序号 nav_seq 与一次性 token；
@@ -446,7 +501,10 @@ export default function App() {
         if (closingTabsRef.current.has(id)) return;
         closingTabsRef.current.add(id);
         try {
-            if (tabsRef.current.length <= 1) return;
+            if (tabsRef.current.length <= 1) {
+                showNotice('至少保留一个标签页');
+                return;
+            }
             await enqueueLifecycle(async () => {
                 try {
                     // Rust close_tab 先关 webview 再改 pool，失败会返回 Err：
@@ -462,6 +520,12 @@ export default function App() {
                 const wasActive = activeTabIdRef.current === id;
                 const nextTab = wasActive ? pickNextActiveTab(beforeClose, id) : undefined;
                 loadingTabsRef.current.delete(id);
+                const timeout = loadingTimeoutsRef.current.get(id);
+                if (timeout) {
+                    clearTimeout(timeout);
+                    loadingTimeoutsRef.current.delete(id);
+                }
+                navSeqRef.current.delete(id);
                 tabCountRef.current = Math.max(1, tabCountRef.current - 1);
                 setTabs((prev) => prev.filter((t) => t.id !== id));
                 if (wasActive && nextTab) {
@@ -470,12 +534,12 @@ export default function App() {
                     if (isLinux) {
                         if (!isBlankUrl(nextTab.url)) {
                             markTabLoading(nextTab.id, true);
-                            try {
-                                await invoke('navigate_to_url', { tabId: nextTab.id, url: nextTab.url });
-                            } catch {
-                                console.error('[diag] closeTab navigate failed');
-                                markTabLoading(nextTab.id, false);
-                            }
+                        }
+                        try {
+                            await invoke('activate_tab', { activeTabId: nextTab.id, focus: true });
+                        } catch {
+                            console.error('[diag] closeTab activate failed');
+                            markTabLoading(nextTab.id, false);
                         }
                     } else {
                         try {
@@ -489,9 +553,9 @@ export default function App() {
         } finally {
             closingTabsRef.current.delete(id);
         }
-    }, [ensureWebview, markTabLoading, enqueueLifecycle]);
+    }, [ensureWebview, markTabLoading, enqueueLifecycle, showNotice]);
 
-    const switchTab = useCallback(async (id: number, url?: string) => {
+    const switchTab = useCallback(async (id: number) => {
         const seq = switchSeqRef.current + 1;
         switchSeqRef.current = seq;
         lifecycleGenRef.current += 1;
@@ -501,14 +565,10 @@ export default function App() {
             // 排队期间用户已经又点了别的标签：本次切换的 Rust 侧激活直接作废（UI active 已由最新点击设定）
             if (switchSeqRef.current !== seq) return;
             if (isLinux) {
-                if (url && !isBlankUrl(url)) {
-                    markTabLoading(id, true);
-                    try {
-                        await invoke('navigate_to_url', { tabId: id, url });
-                    } catch {
-                        console.error('[diag] switchTab navigate failed');
-                        if (switchSeqRef.current === seq) markTabLoading(id, false);
-                    }
+                try {
+                    await invoke('activate_tab', { activeTabId: id, focus: true });
+                } catch {
+                    console.error('[diag] switchTab activate failed');
                 }
             } else {
                 try {
@@ -562,7 +622,7 @@ export default function App() {
         if (isLinux) return;
         const el = contentRef.current;
         if (!el) return;
-        requestAnimationFrame(() => {
+        const rafId = requestAnimationFrame(() => {
             const rect = el.getBoundingClientRect();
             invoke('resize_content_area', {
                 x: Math.round(rect.left),
@@ -571,21 +631,33 @@ export default function App() {
                 height: Math.round(rect.height),
             }).catch(() => console.error('IPC invoke failed'));
         });
+        return () => cancelAnimationFrame(rafId);
     }, [settingsPanelOpen]);
 
     // 切换退出自动清除
     const toggleAutoClear = useCallback(async () => {
+        if (settingsInFlightRef.current) return;
+        settingsInFlightRef.current = true;
         const next = { ...settings, auto_clear_on_exit: !settings.auto_clear_on_exit };
         setSettings(next);
+        setAutoClearSaving(true);
         try {
             await invoke('set_settings', { settings: next });
         } catch {
             console.error('[diag] set_settings failed');
+            setSettings(settings);
+            showNotice('设置保存失败，已恢复原值');
+        } finally {
+            settingsInFlightRef.current = false;
+            setAutoClearSaving(false);
         }
-    }, [settings]);
+    }, [settings, showNotice]);
 
     // 清除缓存：定时器句柄集中管理，连续点击时取消上一个并重置，卸载时清理
     const handleClearCache = useCallback(async () => {
+        if (clearInFlightRef.current) return;
+        if (!window.confirm('清除浏览数据将退出所有网站的登录状态并清空缓存，确定继续吗？')) return;
+        clearInFlightRef.current = true;
         if (clearTimerRef.current) {
             clearTimeout(clearTimerRef.current);
             clearTimerRef.current = null;
@@ -600,9 +672,16 @@ export default function App() {
             }, 2000);
         } catch {
             console.error('[diag] clear_browsing_data failed');
-            setClearFeedback('idle');
+            setClearFeedback('error');
+            showNotice('清除浏览数据未完成或正忙，请稍后重试');
+            clearTimerRef.current = setTimeout(() => {
+                clearTimerRef.current = null;
+                setClearFeedback('idle');
+            }, 2500);
+        } finally {
+            clearInFlightRef.current = false;
         }
-    }, []);
+    }, [showNotice]);
 
     useEffect(() => {
         return () => {
@@ -685,8 +764,25 @@ export default function App() {
 
     const handleAddressKeyDown = useCallback((e: React.KeyboardEvent) => {
         // IME 组合输入期间按 Enter 是选词而非确认导航，不能触发搜索
-        if (e.key === 'Enter' && !e.nativeEvent.isComposing) navigate();
-    }, []);
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            void navigate();
+        } else if (e.key === 'Escape') {
+            const tab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+            const restored = tab ? (isBlankUrl(tab.url) ? '' : tab.url) : '';
+            setTabs((prev) => prev.map((t) => (t.id === activeTabIdRef.current ? { ...t, addressInput: restored } : t)));
+            addressInputRef.current?.blur();
+        }
+    }, [navigate]);
+
+    const currentUrl = activeTab?.url ?? '';
+    const schemeIcon = currentUrl.startsWith('https://') ? '🔒' : currentUrl.startsWith('http://') ? '⚠' : '🌐';
+    const schemeTitle = currentUrl.startsWith('https://')
+        ? 'HTTPS 加密连接'
+        : currentUrl.startsWith('http://')
+            ? '未加密的 HTTP 连接'
+            : '本地或新标签页';
+    const canGoBack = !!activeTab && activeTab.historyIndex > 0;
+    const canGoForward = !!activeTab && activeTab.historyIndex < activeTab.history.length - 1;
 
     const btnStyle: React.CSSProperties = {
         width: 28,
@@ -741,7 +837,7 @@ export default function App() {
                             key={tab.id}
                             data-testid="tab"
                             className={tab.id === activeTabId ? 'active' : undefined}
-                            onClick={() => switchTab(tab.id, tab.url)}
+                            onClick={() => switchTab(tab.id)}
                             style={{
                                 display: 'flex',
                                 alignItems: 'center',
@@ -829,19 +925,19 @@ export default function App() {
                     height: TOOLBAR_HEIGHT,
                 }}
             >
-                <button data-testid="back-button" onClick={goBack} style={{ ...navBtn, opacity: activeTab && activeTab.historyIndex > 0 ? 1 : 0.3 }}>
+                <button data-testid="back-button" title="后退" aria-label="后退" disabled={!canGoBack} onClick={goBack} style={{ ...navBtn, cursor: canGoBack ? 'pointer' : 'default', opacity: canGoBack ? 1 : 0.3 }}>
                     ←
                 </button>
-                <button data-testid="forward-button" onClick={goForward} style={{ ...navBtn, opacity: activeTab && activeTab.historyIndex < activeTab.history.length - 1 ? 1 : 0.3 }}>
+                <button data-testid="forward-button" title="前进" aria-label="前进" disabled={!canGoForward} onClick={goForward} style={{ ...navBtn, cursor: canGoForward ? 'pointer' : 'default', opacity: canGoForward ? 1 : 0.3 }}>
                     →
                 </button>
-                <button data-testid="reload-button" onClick={reload} style={navBtn}>
+                <button data-testid="reload-button" title="刷新" aria-label="刷新" onClick={reload} style={navBtn}>
                     ↻
                 </button>
-                <button data-testid="settings-toggle" onClick={() => setSettingsPanelOpen((v) => !v)} style={{ ...navBtn, background: settingsPanelOpen ? '#2d2d52' : 'transparent' }}>
+                <button data-testid="settings-toggle" title="设置" aria-label="设置" onClick={() => setSettingsPanelOpen((v) => !v)} style={{ ...navBtn, background: settingsPanelOpen ? '#2d2d52' : 'transparent' }}>
                     🔧
                 </button>
-                <button data-testid="devtools-button" onClick={openDevtools} style={navBtn}>
+                <button data-testid="devtools-button" title="开发者工具" aria-label="开发者工具" onClick={openDevtools} style={navBtn}>
                     🐞
                 </button>
 
@@ -860,13 +956,14 @@ export default function App() {
                         overflow: 'hidden',
                     }}
                 >
-                    <span style={{ color: '#606080', fontSize: 13 }}>🔒</span>
+                    <span title={schemeTitle} style={{ color: schemeIcon === '⚠' ? '#eab308' : '#606080', fontSize: 13 }}>{schemeIcon}</span>
                     <input
                         ref={addressInputRef}
                         data-testid="address-bar"
                         value={activeTab?.addressInput ?? ''}
                         onChange={handleAddressInputChange}
                         onKeyDown={handleAddressKeyDown}
+                        onFocus={(e) => e.currentTarget.select()}
                         onPaste={handleAddressPaste}
                         onDragOver={(e) => e.preventDefault()}
                         onDrop={(e) => e.preventDefault()}
@@ -955,13 +1052,16 @@ export default function App() {
                   <span style={{ fontSize: 11, color: '#e8e8f0' }}>退出清除</span>
                   <div
                     data-testid="auto-clear-toggle"
+                    role="switch"
+                    aria-checked={settings.auto_clear_on_exit}
+                    aria-busy={autoClearSaving}
                     onClick={toggleAutoClear}
-                    style={{ width: 32, height: 18, borderRadius: 9, cursor: 'pointer', background: settings.auto_clear_on_exit ? '#6366f1' : '#2d2d4a', position: 'relative', flexShrink: 0 }}
+                    style={{ width: 32, height: 18, borderRadius: 9, cursor: autoClearSaving ? 'wait' : 'pointer', opacity: autoClearSaving ? 0.6 : 1, background: settings.auto_clear_on_exit ? '#6366f1' : '#2d2d4a', position: 'relative', flexShrink: 0 }}
                   >
                     <div style={{ width: 14, height: 14, borderRadius: '50%', background: '#fff', position: 'absolute', top: 2, left: settings.auto_clear_on_exit ? 16 : 2, transition: 'left 0.15s' }} />
                   </div>
                 </div>
-                <button data-testid="clear-cache" title="清除缓存与 Cookie 等全部浏览数据（会退出登录）" onClick={handleClearCache} style={{ padding: '4px 10px', border: 'none', borderRadius: 5, background: clearFeedback === 'done' ? '#22c55e' : '#6366f1', color: '#fff', fontSize: 11, cursor: 'pointer', opacity: clearFeedback === 'clearing' ? 0.7 : 1 }}>{clearFeedback === 'done' ? '✓ 已清除' : clearFeedback === 'clearing' ? '清除中...' : '清除浏览数据'}</button>
+                <button data-testid="clear-cache" disabled={clearFeedback === 'clearing'} title="清除缓存与 Cookie 等全部浏览数据（会退出登录）" onClick={handleClearCache} style={{ padding: '4px 10px', border: 'none', borderRadius: 5, background: clearFeedback === 'done' ? '#22c55e' : clearFeedback === 'error' ? '#ef4444' : '#6366f1', color: '#fff', fontSize: 11, cursor: clearFeedback === 'clearing' ? 'wait' : 'pointer', opacity: clearFeedback === 'clearing' ? 0.7 : 1 }}>{clearFeedback === 'done' ? '✓ 已清除' : clearFeedback === 'clearing' ? '清除中...' : clearFeedback === 'error' ? '清除失败' : '清除浏览数据'}</button>
               </div>
             )}
 
@@ -998,6 +1098,28 @@ export default function App() {
                     </div>
                 )}
             </div>
+
+            {actionNotice && (
+                <div
+                    role="status"
+                    style={{
+                        position: 'fixed',
+                        bottom: 24,
+                        left: '50%',
+                        transform: 'translateX(-50%)',
+                        padding: '8px 16px',
+                        borderRadius: 6,
+                        background: '#2d2d52',
+                        border: '1px solid #6366f1',
+                        color: '#e8e8f0',
+                        fontSize: 12,
+                        zIndex: 1000,
+                        pointerEvents: 'none',
+                    }}
+                >
+                    {actionNotice}
+                </div>
+            )}
         </div>
     );
 }

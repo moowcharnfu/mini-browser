@@ -9,6 +9,7 @@ import {
     pickNextActiveTab,
     pushHistory,
     urlsEquivalent,
+    applyHistorySnapshot,
     type Tab,
 } from '../../src/utils/tab';
 
@@ -88,23 +89,23 @@ describe('标签页工具', () => {
             expect(r.historyIndex).toBe(1);
         });
 
-        it('命中前一条视为后退，不追加新条目', () => {
+        it('命中前一条但属于新导航时仍压栈（与 Rust TabState::record 一致）', () => {
             const r = pushHistory(['https://a.com', 'https://b.com'], 1, 'https://a.com');
-            expect(r.history).toEqual(['https://a.com', 'https://b.com']);
-            expect(r.historyIndex).toBe(0);
+            expect(r.history).toEqual(['https://a.com', 'https://b.com', 'https://a.com']);
+            expect(r.historyIndex).toBe(2);
         });
 
-        it('命中后一条视为前进，不追加新条目', () => {
+        it('命中后一条但属于新导航时截断前向分支压栈', () => {
             const r = pushHistory(['https://a.com', 'https://b.com'], 0, 'https://b.com');
             expect(r.history).toEqual(['https://a.com', 'https://b.com']);
             expect(r.historyIndex).toBe(1);
         });
 
-        it('A→B→A 导航与 Rust TabState::record 游标一致（压栈语义）', () => {
+        it('A→B→A 新导航与 Rust TabState::record 栈与游标一致', () => {
             const ab = pushHistory(['https://a.com'], 0, 'https://b.com');
             const aba = pushHistory(ab.history, ab.historyIndex, 'https://a.com');
-            expect(aba.history).toEqual(['https://a.com', 'https://b.com']);
-            expect(aba.historyIndex).toBe(0);
+            expect(aba.history).toEqual(['https://a.com', 'https://b.com', 'https://a.com']);
+            expect(aba.historyIndex).toBe(2);
         });
 
         it('超过最大长度时裁剪最旧条目并同步游标', () => {
@@ -147,6 +148,32 @@ describe('标签页工具', () => {
             expect(isPopupUrlAllowed('data:text/html,<h1>x</h1>')).toBe(false);
             expect(isPopupUrlAllowed('about:config')).toBe(false);
             expect(isPopupUrlAllowed('example.com')).toBe(false);
+        });
+    });
+
+    describe('applyHistorySnapshot（Rust 权威历史快照）', () => {
+        it('直接采用后端栈与游标（重复 URL 也不会错位）', () => {
+            const r = applyHistorySnapshot(
+                { history: ['about:blank'], historyIndex: 0 },
+                ['https://a.com', 'https://b.com', 'https://a.com'],
+                2,
+            );
+            expect(r.history).toEqual(['https://a.com', 'https://b.com', 'https://a.com']);
+            expect(r.historyIndex).toBe(2);
+        });
+
+        it('超过上限时裁剪并同步平移游标', () => {
+            const full = Array.from({ length: 110 }, (_, i) => `https://e.com/${i}`);
+            const r = applyHistorySnapshot({ history: [], historyIndex: 0 }, full, 109);
+            expect(r.history).toHaveLength(100);
+            expect(r.historyIndex).toBe(99);
+        });
+
+        it('非法快照拒绝覆盖现有状态', () => {
+            const prev = { history: ['https://keep.com'], historyIndex: 0 };
+            expect(applyHistorySnapshot(prev, undefined, undefined)).toEqual(prev);
+            expect(applyHistorySnapshot(prev, ['https://x.com'], 5)).toEqual(prev);
+            expect(applyHistorySnapshot(prev, [], 0)).toEqual(prev);
         });
     });
 });

@@ -73,9 +73,37 @@ export function urlsEquivalent(a: string, b: string): boolean {
 }
 
 /**
- * 往历史栈里追加一条记录
- * 与当前条目等价时不重复入栈；若命中前一条/后一条则视为后退/前进，
- * 返回新的游标（修复后退/前进事件先于 UI 乐观更新到达时的竞态）
+ * 应用 Rust 下发的权威历史快照（前端只镜像、不自行维护平行历史游标）。
+ * 对裁剪上限做边界保护，防止异常载荷把游标推出数组范围。
+ */
+export function applyHistorySnapshot(
+    current: { history: string[]; historyIndex: number },
+    snapshotHistory: unknown,
+    snapshotIndex: unknown,
+): { history: string[]; historyIndex: number } {
+    if (
+        !Array.isArray(snapshotHistory)
+        || snapshotHistory.length === 0
+        || !snapshotHistory.every((item): item is string => typeof item === 'string')
+        || typeof snapshotIndex !== 'number'
+        || !Number.isInteger(snapshotIndex)
+        || snapshotIndex < 0
+        || snapshotIndex >= snapshotHistory.length
+    ) {
+        return { history: current.history, historyIndex: current.historyIndex };
+    }
+    const sliced = snapshotHistory.slice(-MAX_HISTORY);
+    const shift = snapshotHistory.length - sliced.length;
+    return {
+        history: sliced,
+        historyIndex: Math.max(0, snapshotIndex - shift),
+    };
+}
+
+/**
+ * 无权威快照时的保守历史更新（与 Rust TabState::record 语义一致）：
+ * 与当前条目等价时去重/hash 就地更新；其余一律视为新导航压栈并截断前向分支。
+ * 禁止按相邻 URL 猜测后退/前进——主动导航回旧 URL 是真实新导航。
  */
 export function pushHistory(
     history: string[],
@@ -90,19 +118,6 @@ export function pushHistory(
             return { history: nextHistory, historyIndex };
         }
         return { history, historyIndex };
-    }
-    if (
-        historyIndex > 0
-        && history[historyIndex - 1] !== undefined
-        && urlsEquivalent(history[historyIndex - 1], url)
-    ) {
-        return { history, historyIndex: historyIndex - 1 };
-    }
-    if (
-        historyIndex + 1 < history.length
-        && urlsEquivalent(history[historyIndex + 1], url)
-    ) {
-        return { history, historyIndex: historyIndex + 1 };
     }
     const nextHistory = [...history.slice(0, historyIndex + 1), url];
     let nextIndex = historyIndex + 1;
