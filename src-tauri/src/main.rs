@@ -3537,6 +3537,7 @@ fn main() {
                                 (url_str.clone(), id)
                             };
                             let payload_out = {
+                                let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                                 let g = lock_pool(&pool);
                                 match g.tabs.get(&tab_id) {
                                     Some(t) => UrlPayload::from_tab(tab_id, t, emit_url),
@@ -3816,7 +3817,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
+        allow_download_event, build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
         generate_command_token, is_app_url, is_file_url, is_host_like, is_local_host,
         is_navigation_url_allowed, issue_command_nonces, js_string_literal, normalize_url_input,
         parse_command, parse_command_token, parse_command_nonce, parse_settings_json, POPUP_IFRAME_SCRIPT,
