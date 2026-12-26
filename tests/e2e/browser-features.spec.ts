@@ -19,6 +19,7 @@ test.describe('浏览器核心功能', () => {
 
         await page.locator('[data-testid="settings-toggle"]').click();
         await expect(panel).toHaveCount(1);
+        await expect(page.locator('[data-testid="settings-toggle"]')).toBeVisible();
 
         await page.locator('[data-testid="settings-toggle"]').click();
         await expect(panel).toHaveCount(0);
@@ -34,7 +35,9 @@ test.describe('浏览器核心功能', () => {
     });
 
     test('清除缓存按钮应调用 clear_browsing_data', async ({ page }) => {
+        page.on('dialog', (dialog) => { void dialog.accept(); });
         await page.locator('[data-testid="settings-toggle"]').click();
+        await expect(page.locator('[data-testid="settings-panel"]')).toBeVisible();
         await page.locator('[data-testid="clear-cache"]').click();
 
         await expect.poll(async () => (await callsOf(page, 'clear_browsing_data')).length).toBe(1);
