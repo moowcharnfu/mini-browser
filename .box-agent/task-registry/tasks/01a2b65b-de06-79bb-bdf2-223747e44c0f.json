@@ -1,0 +1,183 @@
+{
+  "artifacts": [
+    {
+      "artifact_id": "artifact_78bd881993ef5401a1183de3",
+      "current_revision_id": "revision_560656a8a9c1db1c4e7372ad",
+      "filename": "变更说明.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229080001/change/变更说明.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_560656a8a9c1db1c4e7372ad",
+          "produced_at": "2026-12-29T08:10:05+08:00",
+          "sha256": "529caa1f38f8a946acb94920192e034ac8200809e00a6e1eb1b01ac0484bf10c",
+          "size": 2839,
+          "turn_id": "01a2bef0-28df-7170-89d5-6aae721562a1"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_30710a7f823171deec7bd58b",
+      "current_revision_id": "revision_6777a59e0669cbf48af1e035",
+      "filename": "summary.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229080001/code/summary.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_6777a59e0669cbf48af1e035",
+          "produced_at": "2026-12-29T08:10:11+08:00",
+          "sha256": "d89164682d84e2e78811bd3d1c0acde7b278da85835cc0fb7d967d182b49dfe5",
+          "size": 920,
+          "turn_id": "01a2bef0-28df-7170-89d5-6aae721562a1"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_b6f013d9edbbde4768b81298",
+      "current_revision_id": "revision_3b83980b5cf7fc5c2e2641b6",
+      "filename": "review.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229080001/change/review.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_3b83980b5cf7fc5c2e2641b6",
+          "produced_at": "2026-12-29T08:10:32+08:00",
+          "sha256": "29d772d87d75255f19cf8f0a428e7fe6e32f19562518bcae69f75dc1bd0194b4",
+          "size": 70359,
+          "turn_id": "01a2bef0-28df-7170-89d5-6aae721562a1"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_af139d36a5ce2e0cf5d76bbe",
+      "current_revision_id": "revision_adae4c53214aa34648b2b206",
+      "filename": "review.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229135400/change/review.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_551c19ee91ec3000f1742ee3",
+          "produced_at": "2026-12-29T14:00:41+08:00",
+          "sha256": "7ec10761e2e916205110368ab0c305c4ae9330735825590d80287fe84b30cdc8",
+          "size": 11455,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_5b3008a9da617362a90e6f6a",
+          "produced_at": "2026-12-29T14:02:45+08:00",
+          "sha256": "b81d3f2f2350fa0a497a7b11ab066e681ccf480b2f74a632b42a665a187c166d",
+          "size": 24569,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_9d1d4d4e84567703f965a8fe",
+          "produced_at": "2026-12-29T14:02:53+08:00",
+          "sha256": "25c21040d9074b0ac9f5151276b4ad677090aa6f0fd0885afe250931485bc42c",
+          "size": 42131,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_09791c3b6c0e5127dfa481f1",
+          "produced_at": "2026-12-29T14:03:48+08:00",
+          "sha256": "51e86b14ba10bb409fca1ca99d0f628db0ccb67d6329df94b8acc62cafd7fd46",
+          "size": 59940,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_76aa99b07e7878893ff7bde8",
+          "produced_at": "2026-12-29T14:05:06+08:00",
+          "sha256": "e31548264672015e3bfe196e156b3fd7afd627cfea94623d4fea16202c9890f8",
+          "size": 62192,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_fd5844ebdc99d443221d5f69",
+          "produced_at": "2026-12-29T14:05:13+08:00",
+          "sha256": "8c67de9fa694ffec61651f1485b58a32e3e04361f881c906f1bf24a6da7c4e98",
+          "size": 68058,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_3328377c81e1d39c64d37959",
+          "produced_at": "2026-12-29T14:05:20+08:00",
+          "sha256": "6faa94aa3d57820314ddc5db1cb21ef3ecf09f193a3c56f314b439e2abd075ca",
+          "size": 73168,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_bb294b80da326a985d642987",
+          "produced_at": "2026-12-29T14:06:13+08:00",
+          "sha256": "7457ffc2244c6ef376f0fc3e5e2aab5ace5b28265bf5013fddc51b16e886be26",
+          "size": 91602,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_1ee95bb6940fa3d3041f8677",
+          "produced_at": "2026-12-29T14:07:38+08:00",
+          "sha256": "fe1faf9cfd12b18ec92e284549d7563a78286981c73b57f7ef016437c0e4ccb1",
+          "size": 101668,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_ced3012140dccec9ccd2a3c1",
+          "produced_at": "2026-12-29T14:12:28+08:00",
+          "sha256": "f1e7e0a1020b1368a0327ba34e465da034ec48cfd246db6e78b7fcb89d6b0413",
+          "size": 102633,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        },
+        {
+          "artifact_revision_id": "revision_adae4c53214aa34648b2b206",
+          "produced_at": "2026-12-29T14:13:25+08:00",
+          "sha256": "db4307daa3c7c08f73dc145077f5f2f232fbcd12f44d1510d26e588267b0b83b",
+          "size": 102819,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_29e8c018ee66079225374ae1",
+      "current_revision_id": "revision_8ebe999d7b96185c30e7c4ee",
+      "filename": "变更说明.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229135400/change/变更说明.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_8ebe999d7b96185c30e7c4ee",
+          "produced_at": "2026-12-29T14:07:44+08:00",
+          "sha256": "b1bdc32247d4d79b524b51c695c169420df5d8659e3de85c6f0c4b82fed6e138",
+          "size": 6319,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        }
+      ]
+    },
+    {
+      "artifact_id": "artifact_b7c6a33590feed08bc615eaf",
+      "current_revision_id": "revision_8b021c5074130f5cc35703e0",
+      "filename": "summary.md",
+      "kind": "document",
+      "mime": "text/markdown",
+      "rel_path": "chat/20261229135400/code/summary.md",
+      "revisions": [
+        {
+          "artifact_revision_id": "revision_8b021c5074130f5cc35703e0",
+          "produced_at": "2026-12-29T14:07:51+08:00",
+          "sha256": "80f08868d6c2ea10cc24811b8c493bacac9fedde8db34023602c0078d013b6f5",
+          "size": 1607,
+          "turn_id": "01a2c032-4344-74ee-9b63-83846a8e2653"
+        }
+      ]
+    }
+  ],
+  "created_at": "2026-12-27T07:16:45.958435+00:00",
+  "current_turn_id": "01a2c075-d04e-74aa-974e-eb5a128e24b7",
+  "execution_status": "completed",
+  "schema_version": 3,
+  "session_id": "01a2b65b-de06-79bb-bdf2-223747e44c0f",
+  "task_id": "01a2b65b-de06-79bb-bdf2-223747e44c0f",
+  "updated_at": "2026-12-29T06:28:19.755300+00:00"
+}

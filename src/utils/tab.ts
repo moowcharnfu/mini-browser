@@ -44,8 +44,8 @@ export function defaultTab(id: number): Tab {
 }
 
 /**
- * URL 等价比较：忽略大小写、末尾斜杠与 fragment
- * 与 Rust 侧 urls_equivalent 保持一致，避免两端对「同一条 URL」判定不同
+ * URL 等价比较：与 Rust 侧 urls_equivalent 一致，忽略末尾斜杠与 fragment（仅 scheme+host 大小写不敏感）。
+ * 用于「是否同 path+query」判断（如弹窗来源是否跳到新文档）；历史条目是否相同请用 urlsSameEntry。
  */
 export function urlsEquivalent(a: string, b: string): boolean {
     /** 仅 scheme + host 大小写不敏感；路径与查询串大小写敏感（/Path 与 /path 常是两个页面） */
@@ -68,6 +68,28 @@ export function urlsEquivalent(a: string, b: string): boolean {
             s = s.slice(0, -1);
         }
         return s;
+    };
+    return normalize(a) === normalize(b);
+}
+
+/** 历史条目级 URL 比较：保留 fragment（与 Rust urls_same_entry 一致），供弹窗来源精确 hash 变化与去重使用 */
+export function urlsSameEntry(a: string, b: string): boolean {
+    const normalize = (u: string): string => {
+        let s = u.trim();
+        const hash = s.indexOf('#');
+        const frag = hash >= 0 ? s.slice(hash) : '';
+        if (hash >= 0) s = s.slice(0, hash);
+        const sep = s.indexOf('://');
+        if (sep >= 0) {
+            const scheme = s.slice(0, sep).toLowerCase();
+            const rest = s.slice(sep + 3);
+            const end = rest.search(/[/?]/);
+            const host = end >= 0 ? rest.slice(0, end) : rest;
+            const tail = end >= 0 ? rest.slice(end) : '';
+            s = `${scheme}://${host.toLowerCase()}${tail}`;
+        }
+        while (s.length > 1 && s.endsWith('/')) s = s.slice(0, -1);
+        return s + frag;
     };
     return normalize(a) === normalize(b);
 }
@@ -110,13 +132,7 @@ export function pushHistory(
     historyIndex: number,
     url: string,
 ): { history: string[]; historyIndex: number } {
-    if (history[historyIndex] !== undefined && urlsEquivalent(history[historyIndex], url)) {
-        // 同 path+query 仅 fragment 变化（SPA hash 路由）：就地更新当前条目 URL 保留 hash，不新增历史
-        if (history[historyIndex] !== url) {
-            const nextHistory = [...history];
-            nextHistory[historyIndex] = url;
-            return { history: nextHistory, historyIndex };
-        }
+    if (history[historyIndex] !== undefined && urlsSameEntry(history[historyIndex], url)) {
         return { history, historyIndex };
     }
     const nextHistory = [...history.slice(0, historyIndex + 1), url];

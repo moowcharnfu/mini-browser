@@ -111,7 +111,8 @@ Mini Browser 按平台分两条**页面渲染路径**（外加三平台共同的
 `tauri.conf.json` 的窗口配置为 `create: false`，`setup()` 里用 `WebviewWindowBuilder::from_config()`
 创建主窗口（**不区分平台**，macOS / Windows / Linux 同一条路径）。原因：
 
-- 必须设置伪装 User-Agent（`user_agent()` 按平台返回真实内核标识，修正 WKWebView/WebKitGTK 的 UA 误判）
+- 必须设置 User-Agent（`user_agent()` 仅 macOS/Linux 返回带 `Version/… Safari/…` 的标识以修正旧内核误判；
+  Windows 返回 `None` 使用 WebView2 原生默认 UA，避免 UA 字符串版本与 `sec-ch-ua`/`userAgentData` 不一致被风控站点拒绝）
 - 必须拦截 `on_new_window`，把 `window.open` 转成应用内新标签：Linux 直接由 Rust 建标签页，
   macOS / Windows 通过 `popup://request` 事件交给 React 建标签（子 webview 语义下需要前端参与）
 
@@ -212,14 +213,21 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   由 `devtools` 门控（去掉 release 下工具栏「开发者工具」按钮失效）。
 - **日志脱敏**：URL 进入日志前统一 `redact_url()`（截断 query/fragment、UTF-8 字符边界处限长 120 字节），
   不打印完整 `tabs_json` 与命令 `value`；前端对应 `redactUrl()`。调试日志由 `debug_log!` 宏限定为 debug 构建才输出。
-- **下载、拖拽与粘贴防线**：所有 WebView（主窗口与子 webview）的 `on_download` 只放行 http/https，
-  并同时拦截 URL path 与最终落盘 `destination.file_name()` 上 `exe`/`msi`/`bat`/`cmd`/`ps1`/`sh`/`vbs`/`jar`/`dmg`/`appimage` 等
-  可执行或脚本扩展名（防 `download?id=1` 配 `Content-Disposition: filename=x.exe` 绕过，仍保留百分号解码；当前无下载确认弹窗 UI）；
-  macOS 摄像头/麦克风权限由替换 `WryWebViewUIDelegate` 的 `requestMediaCapturePermissionForOrigin` IMP 返回
-  `WKPermissionDecision::Prompt`（交还系统 TCC 原生弹窗询问，替代 wry 默认直接 `Grant`），并在 `src-tauri/Info.plist`
+- **下载、拖拽与粘贴防线**：所有 WebView（主窗口与子 webview）的 `on_download` 采用**扩展名白名单**：
+  只放行常见文档/图片/压缩包/音视频等安全扩展名，其余一律拒绝（可执行与脚本格式同时保留扩展名黑名单校验，
+  补齐 `com`/`pif`/`cpl`/`psm1`/`psd1`/`msh`/`sct`/`wsh`/`application`/`msp`/`mst`/`chm`/`reg`/`url`/`website`/`scf` 等，
+  同时校验 URL path 与最终落盘 `destination.file_name()`，防 `download?id=1` 配 `Content-Disposition: filename=x.exe` 绕过，
+  仍保留百分号解码；当前无下载确认弹窗 UI）。网页纯前端导出（`URL.createObjectURL(blob)` + `<a download>`）的
+  `blob:` 下载在内嵌 origin 为 http(s) 时放行；Windows 通过 `additional_browser_args` 恢复 SmartScreen
+  （覆盖 wry 默认关闭 `msSmartScreenProtection` 的参数，真机拦截 UI 待验证）。
+  macOS 摄像头/麦克风权限由替换真实 `WKWebView` 的 `WKUIDelegate` 实例的 `requestMediaCapturePermissionForOrigin` IMP
+  返回 `WKPermissionDecision::Prompt`（从 `wv.UIDelegate()` 实例取运行时类定位方法，不再按固定类名字符串猜测，
+  交还系统 TCC 原生弹窗询问，替代 wry 默认直接 `Grant`；安装失败在 release 打错误日志，绝不静默回退 Grant），
+  并在 `src-tauri/Info.plist`
   声明 `NSCameraUsageDescription` / `NSMicrophoneUsageDescription`、在 `src-tauri/Entitlements.plist`（经 `tauri.conf.json`
   `bundle.macOS.entitlements` 关联）声明 Hardened Runtime 下必需的 `com.apple.security.device.camera` 与
-  `com.apple.security.device.audio-input`（修改后首次请求可能需重启应用生效）；
+  `com.apple.security.device.audio-input`（修改后首次请求可能需重启应用生效；IMP 安装失败会输出
+  `[security] ERROR media permission IMP NOT installed`）；
   页面默认拖拽落盘导航（drop 链接/文件替换当前页）被显式阻止；地址栏粘贴内容剥除换行与控制字符并限长 2048。
 - **标签关闭一致性（macOS / Windows 子 webview）**：`close_tab` 先调用子 webview `close()`，失败直接返回错误、
   不修改 Rust pool；前端收到失败后保留标签与配额计数，保证前后端状态一致。新建/切换/关闭的前端生命周期操作
@@ -229,14 +237,15 @@ Linux 上 GTK 子 webview 有兼容性问题 + `__TAURI_INTERNALS__.invoke()` �
   （多实例防后写覆盖，锁超时/超 10s 死锁文件自动放弃或清理），临时文件以 `0600` 权限写入后原子 rename；
   启动只清理修改时间超过 10 秒的陈旧 `.tmp.<pid>`，避免误删另一实例正在写入的临时文件。
 - **退出清理**：开启「退出时清除数据」后，`CloseRequested` 会 `prevent_close()`，清理与超时等待分线程执行
-  （不阻塞窗口事件循环）。**Linux** 直接调用原生 `WebsiteDataManager::clear` 并等待其真实完成回调返回后
-  才置位退出信号（删除已落盘），另保留 5 秒超时兜底（超时强制退出则不受落盘保证）。
-  工作线程等待原生回调使用 `recv_timeout(4s)`（超时释放互斥标记不永久占用），手动清理与退出清理通过
-  `BROWSING_DATA_CLEARING` 互斥标记串行执行（RAII 保证复位）。
-  **macOS / Windows** 手动清理同样走原生完成回调（`WKWebsiteDataStore::removeDataOfTypes` / WebView2
-  `ICoreWebView2Profile2::ClearBrowsingDataAll`）并 `recv_timeout` 等待后才 reload 当前活跃标签与返回成功；
-  前端按钮防连点、弹出确认框并在完成或失败（含互斥占用、超时未完成）后显示结果反馈。若原生回调超时（>4s），
-  任务释放互斥并继续流程，原生侧是否最终落盘完成属未闭环残余窗口（未在本地真机验证）。
+  （不阻塞窗口事件循环）。**三平台** 均只以**原生真实完成回调**判定成功：接口获取失败、投递失败、原生回调 `Err`
+  一律回调失败，绝不把超时或失败当成功；Windows COM 失败额外回退 `main.clear_all_browsing_data()` 投递，但仍不假定成功。
+  底层 `in_flight` 互斥状态**只由真实原生回调释放**（超时等待外层用 `Condvar::wait_timeout`），超时后底层互斥保持占用，
+  迟到删除未落盘前不允许再次发起清理，避免抹掉用户超时后刚重新登录写入的 Cookie。
+  手动清理：macOS/Windows 先关闭全部子 WebView（停止后台标签脚本回写共享 Cookie）再删除，完成后按当前真实活跃标签
+  恢复视图（清理在途由前端禁用新建/切换/关闭/导航、Rust 侧 `browsing_data_clearing_ui` 标志双重拒绝）；Linux 先跳
+  `about:blank` 停页（先抢到清理锁才跳转）。退出清理订阅同一次在途清理的真实完成通知，统一预算
+  `锁等待 + 原生等待 <= 5s`，超时由外层打错误日志后强制 `exit(0)`（不伪报清理完成）。
+  前端按钮防连点、弹出确认框并在完成或失败（含互斥占用、超时未完成）后显示结果反馈；超时返回失败并提示稍后重试。
 
 技术栈：React + TypeScript + Vite（前端），Tauri v2 + Rust（后端），系统原生 WebView（WebKit / WebView2 / WebKitGTK）
 

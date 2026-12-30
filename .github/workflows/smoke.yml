@@ -12,6 +12,8 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths:
       - 'src/**'
       - 'src-tauri/**'
@@ -108,6 +110,7 @@ jobs:
           grep -q "\[setup\] done" smoke.log || { echo "::error::Linux 冒烟失败：30s 内未出现 [setup] done"; exit 1; }
           # 兜底注入线程随 app 启动，验证未 panic
           ! grep -q "panicked at" smoke.log || { echo "::error::Linux 冒烟失败：检测到 panic"; exit 1; }
+          ! grep -q "media permission IMP NOT installed" smoke.log || { echo "::error::Linux 冒烟失败：出现安全策略安装失败日志"; exit 1; }
 
       - name: Smoke test (Windows)
         if: matrix.platform == 'windows-latest'
@@ -129,6 +132,9 @@ jobs:
           }
           Get-Content smoke-out.log, smoke-err.log -ErrorAction SilentlyContinue | Select-Object -First 50
           if (-not $ok) { Write-Output "::error::Windows 冒烟失败：30s 内未出现 [setup] done"; exit 1 }
+          $logAll = (Get-Content smoke-out.log -Raw -ErrorAction SilentlyContinue) + (Get-Content smoke-err.log -Raw -ErrorAction SilentlyContinue)
+          if ($logAll -match "panicked at") { Write-Output "::error::Windows 冒烟失败：检测到 panic"; exit 1 }
+          if ($logAll -match "media permission IMP NOT installed") { Write-Output "::error::Windows 冒烟失败：出现安全策略安装失败日志"; exit 1 }
 
       - name: Smoke test (macOS)
         if: matrix.platform == 'macos-latest'
@@ -149,6 +155,10 @@ jobs:
           echo "--- smoke log ---"
           head -50 smoke.log
           if [ "$ok" -ne 1 ]; then echo "::error::macOS 冒烟失败：30s 内未出现 [setup] done"; exit 1; fi
+          ! grep -q "panicked at" smoke.log || { echo "::error::macOS 冒烟失败：检测到 panic"; exit 1; }
+          # macOS 媒体权限 IMP 是本次安全承诺的关键路径：失败必须让冒烟失败，避免 release 静默回退 Grant
+          ! grep -q "media permission IMP NOT installed" smoke.log || { echo "::error::macOS 冒烟失败：媒体权限 IMP 未安装"; exit 1; }
+          ! grep -q "arg count mismatch" smoke.log || { echo "::error::macOS 冒烟失败：媒体权限方法参数个数异常"; exit 1; }
 
       - name: Upload smoke logs
         if: always()

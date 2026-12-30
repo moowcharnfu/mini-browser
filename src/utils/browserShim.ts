@@ -27,16 +27,8 @@ const tabHistories = new Map<number, ShimTabHistory>([
     [1, { url: 'about:blank', history: ['about:blank'], historyIndex: 0 }],
 ]);
 
-function urlsEquivalent(a: string, b: string): boolean {
-    return a.trim().replace(/#.*$/, '') === b.trim().replace(/#.*$/, '');
-}
-
-function pushSnapshot(state: ShimTabHistory, url: string): void {
-    if (urlsEquivalent(state.url, url)) {
-        state.url = url;
-        state.history[state.historyIndex] = url;
-        return;
-    }
+function pushSnapshotForEntry(state: ShimTabHistory, url: string): void {
+    if (state.history[state.historyIndex] === url) return;
     const next = [...state.history.slice(0, state.historyIndex + 1), url];
     state.history = next.length > 100 ? next.slice(next.length - 100) : next;
     state.historyIndex = state.history.length - 1;
@@ -71,7 +63,7 @@ function installBrowserShim(): void {
             return;
         }
         const cur = tabHistories.get(p.tab_id) ?? { url: p.url, history: [], historyIndex: 0 };
-        pushSnapshot(cur, p.url);
+        pushSnapshotForEntry(cur, p.url);
         tabHistories.set(p.tab_id, cur);
     };
     void listen<{ tab_id: number; url: string; history?: string[]; history_index?: number }>(
@@ -98,7 +90,7 @@ function installBrowserShim(): void {
                     };
                 case 'navigate_to_url': {
                     const cur = tabHistories.get(tabId) ?? { url: 'about:blank', history: ['about:blank'], historyIndex: 0 };
-                    pushSnapshot(cur, String(args.url ?? cur.url));
+                    pushSnapshotForEntry(cur, String(args.url ?? cur.url));
                     tabHistories.set(tabId, cur);
                     const snap = snapshotPayload(tabId);
                     if (snap) {

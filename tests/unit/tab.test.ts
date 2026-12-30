@@ -9,6 +9,7 @@ import {
     pickNextActiveTab,
     pushHistory,
     urlsEquivalent,
+    urlsSameEntry,
     applyHistorySnapshot,
     type Tab,
 } from '../../src/utils/tab';
@@ -57,6 +58,13 @@ describe('标签页工具', () => {
         });
     });
 
+    describe('urlsSameEntry', () => {
+        it('fragment 不同属于不同历史条目', () => {
+            expect(urlsSameEntry('https://a.com/p#/a', 'https://a.com/p#/b')).toBe(false);
+            expect(urlsSameEntry('HTTPS://A.COM/p#/', 'https://a.com/p#/')).toBe(true);
+        });
+    });
+
     describe('pushHistory', () => {
         it('新 URL 应入栈并推进游标', () => {
             const r = pushHistory(['about:blank'], 0, 'https://a.com');
@@ -70,9 +78,15 @@ describe('标签页工具', () => {
             expect(r.historyIndex).toBe(0);
         });
 
-        it('仅 fragment/尾斜杠变化的 URL 不新增条目，就地更新当前项保留 hash', () => {
+        it('仅 fragment 变化对应原生独立 BF 条目，pushHistory 压栈保留 hash（与 Rust 对齐）', () => {
             const r = pushHistory(['https://a.com'], 0, 'https://a.com/#x');
-            expect(r.history).toEqual(['https://a.com/#x']);
+            expect(r.history).toEqual(['https://a.com', 'https://a.com/#x']);
+            expect(r.historyIndex).toBe(1);
+        });
+
+        it('尾斜杠差异（fragment 相同）视为同一条目不重复入栈', () => {
+            const r = pushHistory(['https://a.com'], 0, 'https://a.com/');
+            expect(r.history).toEqual(['https://a.com']);
             expect(r.historyIndex).toBe(0);
         });
 

@@ -22,6 +22,7 @@ const appWindow = hasTauriIpc
     ? getCurrentWindow()
     : { onResized: () => Promise.resolve(() => {}), isMinimized: () => Promise.resolve(false) };
 const isLinux = navigator.userAgent.includes('Linux');
+const isWindows = navigator.userAgent.includes('Windows');
 
 const TABBAR_HEIGHT = 36;
 const TOOLBAR_HEIGHT = 44;
@@ -217,6 +218,16 @@ export default function App() {
 
     // 创建 tab 或重建被 LRU 淘汰的 WebView
     // about:blank 时不创建 webview（欢迎页和 webview 互斥），但仍通知 Rust 切换 active
+    const restoreActiveIfStale = useCallback((isStale?: () => boolean) => {
+        if (isStale?.() && !isLinux) {
+            const currentActive = activeTabIdRef.current;
+            if (currentActive) {
+                return invoke('activate_tab', { activeTabId: currentActive, focus: false }).catch(() => undefined);
+            }
+        }
+        return Promise.resolve();
+    }, []);
+
     const ensureWebview = useCallback(async (
         tabId: number,
         tabOverride?: Tab,
@@ -231,13 +242,19 @@ export default function App() {
             return false;
         }
         if (isBlankUrl(tab.url)) {
-            if (isStale?.()) return false;
+            if (isStale?.()) {
+                await restoreActiveIfStale(isStale);
+                return false;
+            }
             await invoke('activate_tab', { activeTabId: tabId, focus: false });
             return false;
         }
         const result = await invoke<{ tab_id: number; needs_recreate: boolean }>('activate_tab', { activeTabId: tabId, focus: focusPage });
         // 多次 await 之间可能被更新的切换/导航抢占：过期操作不得继续 create/activate 覆盖新状态
-        if (isStale?.()) return false;
+        if (isStale?.()) {
+            await restoreActiveIfStale(isStale);
+            return false;
+        }
         if (result.needs_recreate) {
             const el = contentRef.current;
             const rect = el?.getBoundingClientRect();
@@ -249,12 +266,16 @@ export default function App() {
                 width: Math.round(rect?.width ?? 1200),
                 height: Math.round(rect?.height ?? 800),
             });
-            if (isStale?.()) return false;
+            if (isStale?.()) {
+                // Rust create_tab 已默认隐藏非活跃子 WebView；这里再恢复一次当前活跃标签视图做收敛兜底
+                await restoreActiveIfStale(isStale);
+                return false;
+            }
             await invoke('activate_tab', { activeTabId: tabId, focus: focusPage });
             return true;
         }
         return false;
-    }, []);
+    }, [restoreActiveIfStale]);
 
     // 创建失败统一回滚：移除标签 + 回退激活 + 回退配额计数。
     // 回退激活在 updater 外判定（用 ref 快照），setActiveTabId 不放进 setTabs updater——
@@ -282,6 +303,10 @@ export default function App() {
         const tab = tabsRef.current.find((t) => t.id === tabId);
         const raw = (url ?? tab?.addressInput ?? '').trim();
         if (!raw || !tab) return;
+        if (clearInFlightRef.current) {
+            showNotice('正在清除浏览数据，请稍后再导航');
+            return;
+        }
 
         markTabLoading(tabId, true);
         // 导航序号：快速连续导航时，先发出的慢请求晚失败不能把后一次导航的 loading 清掉
@@ -365,6 +390,10 @@ export default function App() {
     }, [enqueueLifecycle]);
 
     const newTab = useCallback(async (url?: string, popupToken?: string) => {
+        if (clearInFlightRef.current) {
+            showNotice('正在清除浏览数据，请稍后再新建标签');
+            return;
+        }
         if (tabCountRef.current >= MAX_TABS) {
             showNotice(`已达到最大标签数量（${MAX_TABS} 个）`);
             return;
@@ -496,6 +525,10 @@ export default function App() {
     }, [newTab]);
 
     const closeTab = useCallback(async (id: number) => {
+        if (clearInFlightRef.current) {
+            showNotice('正在清除浏览数据，请稍后再切换或关闭标签');
+            return;
+        }
         // 并发互斥：invoke 往返期间再次点击/快速关多个标签时，同一 id 只允许一个在途关闭，
         // 否则 tabCountRef 会被多次递减（计数与实际标签数漂移）
         if (closingTabsRef.current.has(id)) return;
@@ -556,6 +589,10 @@ export default function App() {
     }, [ensureWebview, markTabLoading, enqueueLifecycle, showNotice]);
 
     const switchTab = useCallback(async (id: number) => {
+        if (clearInFlightRef.current) {
+            showNotice('正在清除浏览数据，请稍后再切换标签');
+            return;
+        }
         const seq = switchSeqRef.current + 1;
         switchSeqRef.current = seq;
         lifecycleGenRef.current += 1;
@@ -838,6 +875,7 @@ export default function App() {
                             data-testid="tab"
                             className={tab.id === activeTabId ? 'active' : undefined}
                             onClick={() => switchTab(tab.id)}
+                            aria-disabled={clearFeedback === 'clearing'}
                             style={{
                                 display: 'flex',
                                 alignItems: 'center',
@@ -845,7 +883,8 @@ export default function App() {
                                 padding: '4px 8px',
                                 background: tab.id === activeTabId ? '#2d2d52' : 'transparent',
                                 borderRadius: 6,
-                                cursor: 'pointer',
+                                cursor: clearFeedback === 'clearing' ? 'not-allowed' : 'pointer',
+                                opacity: clearFeedback === 'clearing' && tab.id !== activeTabId ? 0.6 : 1,
                                 minWidth: 100,
                                 maxWidth: 180,
                                 height: 28,
@@ -865,6 +904,7 @@ export default function App() {
                             </span>
                             <button
                                 data-testid="close-tab"
+                                disabled={clearFeedback === 'clearing'}
                                 onClick={(e) => {
                                     e.stopPropagation();
                                     closeTab(tab.id);
@@ -891,6 +931,7 @@ export default function App() {
                 </div>
                 <button
                     data-testid="new-tab-button"
+                    disabled={clearFeedback === 'clearing'}
                     onClick={() => newTab()}
                     style={{
                         width: 26,
@@ -899,7 +940,7 @@ export default function App() {
                         background: 'transparent',
                         color: '#a0a0c0',
                         borderRadius: 6,
-                        cursor: 'pointer',
+                        cursor: clearFeedback === 'clearing' ? 'not-allowed' : 'pointer',
                         flexShrink: 0,
                         marginRight: 4,
                         fontSize: 16,
@@ -937,7 +978,7 @@ export default function App() {
                 <button data-testid="settings-toggle" title="设置" aria-label="设置" onClick={() => setSettingsPanelOpen((v) => !v)} style={{ ...navBtn, background: settingsPanelOpen ? '#2d2d52' : 'transparent' }}>
                     🔧
                 </button>
-                <button data-testid="devtools-button" title="开发者工具" aria-label="开发者工具" onClick={openDevtools} style={navBtn}>
+                <button data-testid="devtools-button" title={isWindows ? '打开开发者工具（Windows 需在 DevTools 窗口手动关闭）' : '开关开发者工具'} aria-label="开发者工具" onClick={openDevtools} style={navBtn}>
                     🐞
                 </button>
 
