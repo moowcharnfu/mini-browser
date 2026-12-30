@@ -20,6 +20,11 @@ on:
       - 'tests/**'
       - '.github/workflows/smoke.yml'
 
+# 同一分支新 push 到达时取消仍在排队/运行中的旧 run，避免旧的 macOS 排队任务占着并发位互相等
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   smoke:
     strategy:
@@ -30,7 +35,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
-          - platform: macos-latest
+          - platform: macos-15
             target: aarch64-apple-darwin
 
     runs-on: ${{ matrix.platform }}
@@ -137,7 +142,7 @@ jobs:
           if ($logAll -match "media permission IMP NOT installed") { Write-Output "::error::Windows 冒烟失败：出现安全策略安装失败日志"; exit 1 }
 
       - name: Smoke test (macOS)
-        if: matrix.platform == 'macos-latest'
+        if: matrix.platform == 'macos-15'
         shell: bash
         working-directory: ./src-tauri
         run: |

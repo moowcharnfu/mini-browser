@@ -873,50 +873,58 @@ static MACOS_MEDIA_PROMPT_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 fn try_install_macos_media_permission_from_webview(wv: &tauri::Webview) -> bool {
-    use objc2::msg_send;
     use objc2::runtime::AnyClass;
     use objc2::sel;
     if MACOS_MEDIA_PROMPT_INSTALLED.load(Ordering::SeqCst) {
         return true;
     }
-    let mut result = Err("unknown".to_string());
-    let _ = wv.with_webview(|pv| unsafe {
-        let ptr = pv.inner() as *mut objc2_web_kit::WKWebView;
-        if ptr.is_null() {
-            result = Err("WKWebView pointer null".to_string());
-            return;
-        }
-        let wv_ref: &objc2_web_kit::WKWebView = &*ptr;
-        let Some(delegate) = wv_ref.UIDelegate() else {
-            result = Err("WKWebView uiDelegate is nil".to_string());
-            return;
+    // with_webview 要求闭包为 Send + 'static；用 channel 把结果传回。
+    // 主线程调用时 Tauri 同步执行闭包；非主线程投递到主线程时有限等待（不永久阻塞）。
+    let (result_tx, result_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let sent = wv.with_webview(move |pv| {
+        let r = unsafe {
+            (|| -> Result<(), String> {
+                let ptr = pv.inner() as *mut objc2_web_kit::WKWebView;
+                if ptr.is_null() {
+                    return Err("WKWebView pointer null".to_string());
+                }
+                let wv_ref: &objc2_web_kit::WKWebView = &*ptr;
+                let Some(delegate) = wv_ref.UIDelegate() else {
+                    return Err("WKWebView uiDelegate is nil".to_string());
+                };
+                // 直接从真实 delegate 实例取运行时类（不猜类名字符串，不受版本号/模块路径影响）
+                use objc2::rc::Retained;
+                let obj_ptr = Retained::as_ptr(&delegate) as *const objc2::runtime::AnyObject;
+                if obj_ptr.is_null() {
+                    return Err("delegate object pointer null".to_string());
+                }
+                let cls: &AnyClass = (*obj_ptr).class();
+                let method = cls.instance_method(
+                    sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
+                );
+                let Some(method) = method else {
+                    return Err(format!("media permission selector not found on {}", cls.name().to_string_lossy()));
+                };
+                if method.arguments_count() != 7 {
+                    return Err(format!("media permission method arg count mismatch: expected 7, got {}", method.arguments_count()));
+                }
+                method.set_implementation(std::mem::transmute::<
+                    MediaPermissionImp,
+                    unsafe extern "C-unwind" fn(),
+                >(macos_prompt_media_permission as MediaPermissionImp));
+                MACOS_MEDIA_PROMPT_INSTALLED.store(true, Ordering::SeqCst);
+                debug_log!("[security] macOS media capture permission policy set to Prompt on class {}", cls.name().to_string_lossy());
+                Ok(())
+            })()
         };
-        // 直接从真实 delegate 实例取运行时类（不猜类名字符串，不受版本号/模块路径影响）
-        use objc2::rc::Retained;
-        let obj_ptr = Retained::as_ptr(&delegate) as *const objc2::runtime::AnyObject;
-        if obj_ptr.is_null() {
-            result = Err("delegate object pointer null".to_string());
-            return;
-        }
-        let cls: &AnyClass = (*obj_ptr).class();
-        let method = cls.instance_method(
-            sel!(webView:requestMediaCapturePermissionForOrigin:initiatedByFrame:type:decisionHandler:),
-        );
-        let Some(method) = method else {
-            result = Err(format!("media permission selector not found on {}", cls.name().to_string_lossy()));
-            return;
-        };
-        if method.arguments_count() != 7 {
-            result = Err(format!("media permission method arg count mismatch: expected 7, got {}", method.arguments_count()));
-            return;
-        }
-        method.set_implementation(std::mem::transmute::<
-            MediaPermissionImp,
-            unsafe extern "C-unwind" fn(),
-        >(macos_prompt_media_permission as MediaPermissionImp));
-        MACOS_MEDIA_PROMPT_INSTALLED.store(true, Ordering::SeqCst);
-        debug_log!("[security] macOS media capture permission policy set to Prompt on class {}", cls.name().to_string_lossy());
-        result = Ok(());
+        let _ = result_tx.send(r);
+    });
+    if sent.is_err() {
+        error_log!("[security] ERROR media permission IMP NOT installed (fallback Grant may still be active): with_webview dispatch failed");
+        return false;
+    }
+    let result = result_rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap_or_else(|_| {
+        Err("timeout waiting for macOS media permission IMP installation".to_string())
     });
     match result {
         Ok(()) => true,
@@ -2111,10 +2119,11 @@ impl WebViewPool {
             .iter()
             .position(|item| item.url == url || urls_equivalent(&item.url, url) || urls_same_entry(&item.url, url));
         if let Some(pos) = matched_pos {
-            let item = self.interrupted_loads.remove(pos);
-            if let Some(tab) = self.tabs.get_mut(&item.tab_id) {
-                if tab.provisional.is_none() && urls_equivalent(&tab.url, url) {
-                    tab.url = url.to_string();
+            if let Some(item) = self.interrupted_loads.remove(pos) {
+                if let Some(tab) = self.tabs.get_mut(&item.tab_id) {
+                    if tab.provisional.is_none() && urls_equivalent(&tab.url, url) {
+                        tab.url = url.to_string();
+                    }
                 }
             }
         }
@@ -3119,7 +3128,8 @@ fn apply_settings_and_persist(app: &AppHandle, settings: &SessionSettings) -> Re
 #[tauri::command]
 fn get_settings(app: AppHandle) -> SessionSettings {
     let settings = app.state::<Arc<Mutex<SessionSettings>>>();
-    lock_settings(&settings).clone()
+    let snapshot = lock_settings(&settings).clone();
+    snapshot
 }
 
 #[tauri::command]
@@ -3271,6 +3281,7 @@ fn start_native_browsing_data_clear(app: &AppHandle, on_done: impl FnOnce(Result
         };
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
         let main_for_fallback = main.clone();
+        let callback_tx = tx.clone();
         let sent = main.with_webview(move |pv| {
             let result = unsafe {
                 pv.controller()
@@ -3282,10 +3293,10 @@ fn start_native_browsing_data_clear(app: &AppHandle, on_done: impl FnOnce(Result
                         profile.ClearBrowsingDataAll(&ClearBrowsingDataCompletedHandler::create(
                             Box::new(move |res| {
                                 match res {
-                                    Ok(()) => { let _ = tx.send(Ok(())); }
+                                    Ok(()) => { let _ = callback_tx.send(Ok(())); }
                                     Err(e) => {
                                         error_log!("[clear] WebView2 ClearBrowsingDataAll callback HRESULT error: {}", e);
-                                        let _ = tx.send(Err(format!("WebView2 原生清理回调失败: {}", e)));
+                                        let _ = callback_tx.send(Err(format!("WebView2 原生清理回调失败: {}", e)));
                                     }
                                 }
                                 Ok(())
@@ -4041,7 +4052,7 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                 let url = {
                     let mut g = lock_pool(&pool);
                     let url = g.tab_url(*id).unwrap_or_else(|| "about:blank".to_string());
-                    g.begin_linux_load(id, &url, false);
+                    g.begin_linux_load(*id, &url, false);
                     url
                 };
                 let _ = navigate_main_replace(app, &url);
@@ -4504,7 +4515,8 @@ fn main() {
             debug_log!("[setup] initializing mini browser with native decorations");
             // 在任何 WebView 创建与首次导航策略回调之前初始化 app_url_prefixes（消除启动时序隐式依赖）
             {
-                let prefixes = build_app_url_prefixes(app.config().build.dev_url.as_ref(), true);
+                let dev_url = app.config().build.dev_url.as_ref().map(|u| u.to_string());
+                let prefixes = build_app_url_prefixes(dev_url.as_ref(), true);
                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                 lock_pool(&pool).app_url_prefixes = prefixes;
             }
@@ -4592,7 +4604,7 @@ fn main() {
             if let Some(main_wv) = app.handle().get_webview("main") {
                 let pool_for_bf = app.state::<Arc<Mutex<WebViewPool>>>().inner().clone();
                 let _ = main_wv.with_webview(move |wv| {
-                    use webkit2gtk::{NavigationPolicyDecision, PolicyDecisionExt, WebViewExt};
+                    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, WebViewExt};
                     use webkit2gtk::glib::prelude::*;
                     let inner = wv.inner();
                     inner.connect_decide_policy(move |_v, decision, _type| {
@@ -4709,16 +4721,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        allow_download_event, build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
-        generate_command_token, is_app_url, is_file_url, is_host_like, is_local_host,
+        allow_download_event, build_app_url_prefixes, build_toolbar_script, consume_command_nonce, constant_time_eq, display_url,
+        generate_command_token, is_app_url, is_blob_with_http_origin, is_file_url, is_host_like, is_local_host,
         is_navigation_url_allowed, is_popup_navigation_url_allowed, issue_command_nonces, js_string_literal,
         normalize_url_input, parse_command, parse_command_token, parse_command_nonce, parse_settings_json,
-        LinuxActiveLoad, LINUX_ACTIVE_LOAD_STALE_MS, POPUP_IFRAME_SCRIPT,
+        prepare_native_traverse_with, urls_same_entry, LinuxActiveLoad, LINUX_ACTIVE_LOAD_STALE_MS, POPUP_IFRAME_SCRIPT,
         popup_rate_allow, popup_target_allowed, redact_url, scripts_allowed_for_url,
         urls_equivalent, PopUpRateState, TabState, WebViewPool, MAX_TABS, NONCE_BATCH_SIZE,
         POPUP_RATE_MAX_HOSTS, POPUP_RATE_MAX_PER_HOST, POPUP_RATE_MAX_TOTAL, POPUP_RATE_WINDOW,
-        QUERY_ENCODE_SET, MAX_PENDING_NONCES,
+        QUERY_ENCODE_SET, MAX_PENDING_NONCES, MAX_INTERRUPTED_LOADS,
     };
+    use std::sync::{Arc, Mutex};
 
     #[test]
     fn redact_url_handles_utf8_boundary_without_panic() {
@@ -5133,9 +5146,9 @@ mod tests {
 
     #[test]
     fn toolbar_script_embeds_token_and_state() {
-        let script = build_toolbar_script("[]", 1, "{\"auto_clear_on_exit\":false}", "[]", "tok-en", &["nonce1".to_string()], true);
+        let script = build_toolbar_script("[]", 1, "{\"auto_clear_on_exit\":false}", "[]", "tok-en", &["nonce1".to_string()], true, "");
         assert!(script.contains("var __mb_cmd_token=\"tok-en\";"));
-        assert!(script.contains("__mb_toolbar_state={tabs:[],active:1,settings:{\"auto_clear_on_exit\":false},app_urls:[]}"));
+        assert!(script.contains("__mb_toolbar_state={tabs:[],active:1,settings:{\"auto_clear_on_exit\":false},app_urls:[],"));
         // 关键安全属性：不把 token/state 写入 window 全局
         assert!(!script.contains("window.__MB_STATE__"));
         assert!(script.contains("__mb_t="));
@@ -5146,10 +5159,10 @@ mod tests {
     #[test]
     fn file_url_drops_ctx_menu_but_keeps_toolbar() {
         // 对照组：允许时右键菜单标记存在
-        let allowed = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], true);
+        let allowed = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], true, "");
         assert!(allowed.contains("__mb_ctx_installed"));
         // 豁免时卸载右键菜单（含移除脚本）且不内嵌右键菜单监听实现，工具栏本体与命令通道保留（Linux 唯一 UI）
-        let exempt = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], false);
+        let exempt = build_toolbar_script("[]", 1, "{}", "[]", "tok", &["nonce1".to_string()], false, "");
         assert!(!exempt.contains("addEventListener('contextmenu',showMenu)"));
         assert!(exempt.contains("__mb_ctx_cleanup"));
         assert!(exempt.contains("var __mb_cmd_token=\"tok\";"));
@@ -5606,7 +5619,7 @@ mod tests {
             let _ = done_tx.send(ok);
             ok
         });
-        let got = std::sync::mpsc::recv_timeout(done_rx, std::time::Duration::from_millis(2000));
+        let got = done_rx.recv_timeout(std::time::Duration::from_millis(2000));
         assert!(got.is_ok(), "prepare_native_traverse 后台执行超时，疑似同线程自锁");
         assert!(got.unwrap());
         handle.join().unwrap();
@@ -5671,7 +5684,8 @@ mod tests {
         ];
         for raw in risky {
             let url = url::Url::parse(raw).unwrap();
-            let dest = std::path::Path::new(&raw.rsplit('/').next().unwrap().to_string());
+            let name = raw.rsplit('/').next().unwrap().to_string();
+            let dest = std::path::Path::new(&name);
             assert!(!allow_download_event(&url, dest), "应拒绝下载风险扩展名: {}", raw);
         }
         let safe = url::Url::parse("https://e.com/report.pdf").unwrap();
