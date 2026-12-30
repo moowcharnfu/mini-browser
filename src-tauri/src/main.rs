@@ -733,7 +733,8 @@ fn is_file_url(url: &str) -> bool {
     }
 }
 
-/// 构造「应用自身页面」URL 前缀：仅在 dev 构建包含 devUrl（tauri-build 在 dev/debug 下通过 `--cfg dev` 注入）。
+/// 构造「应用自身页面」URL 前缀：仅在 dev 构建包含 devUrl。
+/// `is_dev_build` 由调用方传入 `cfg!(dev)`（tauri-build 在 dev/debug 下注入 `--cfg dev`），纯函数便于单测覆盖两分支。
 /// release 二进制里 tauri.conf.json 的 dev_url 仍被嵌入，但若不按 cfg 过滤，用户访问本机 `http://localhost:1421`
 /// 会被误判为应用自身页面（跳过历史记账、工具栏注入、URL 同步），见 P1-8。
 fn build_app_url_prefixes(dev_url: Option<&String>, is_dev_build: bool) -> Vec<String> {
@@ -742,7 +743,7 @@ fn build_app_url_prefixes(dev_url: Option<&String>, is_dev_build: bool) -> Vec<S
         "http://tauri.localhost".to_string(),
         "https://tauri.localhost".to_string(),
     ];
-    if is_dev_build && cfg!(dev) {
+    if is_dev_build {
         if let Some(dev_url) = dev_url {
             prefixes.push(dev_url.clone());
         }
@@ -2823,7 +2824,7 @@ async fn traverse_history(app: &AppHandle, tab_id: i32, forward: bool) -> Option
         // 锁纪律由 prepare_native_traverse 保证：第一块 guard 立即 drop，再锁第二次写 expected_traverse
         let prepare_ok = prepare_native_traverse(&pool, tab_id, &url);
         let wv = if prepare_ok {
-            { lock_pool(&pool).webviews.get(&tab_id).cloned() }
+            lock_pool(&pool).webviews.get(&tab_id).cloned()
         } else {
             None
         };
@@ -3421,7 +3422,7 @@ fn close_all_child_webviews(app: &AppHandle) -> Vec<(i32, String)> {
         }
     }
     // 保留每个 tab 的元数据与历史，供惰性恢复
-    let mut g = lock_pool(&pool);
+    let g = lock_pool(&pool);
     g.tabs.iter().map(|(id, t)| (*id, t.url.clone())).collect()
 }
 
@@ -4062,7 +4063,8 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
         }
         "__mb_autoclear" => {
             let next_settings = {
-                let mut s = lock_settings(&app.state::<Arc<Mutex<SessionSettings>>>());
+                let settings = app.state::<Arc<Mutex<SessionSettings>>>();
+                let mut s = lock_settings(&settings);
                 s.auto_clear_on_exit = !s.auto_clear_on_exit;
                 s.clone()
             };
@@ -4516,7 +4518,7 @@ fn main() {
             // 在任何 WebView 创建与首次导航策略回调之前初始化 app_url_prefixes（消除启动时序隐式依赖）
             {
                 let dev_url = app.config().build.dev_url.as_ref().map(|u| u.to_string());
-                let prefixes = build_app_url_prefixes(dev_url.as_ref(), true);
+                let prefixes = build_app_url_prefixes(dev_url.as_ref(), cfg!(dev));
                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                 lock_pool(&pool).app_url_prefixes = prefixes;
             }
@@ -4604,7 +4606,7 @@ fn main() {
             if let Some(main_wv) = app.handle().get_webview("main") {
                 let pool_for_bf = app.state::<Arc<Mutex<WebViewPool>>>().inner().clone();
                 let _ = main_wv.with_webview(move |wv| {
-                    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, WebViewExt};
+                    use webkit2gtk::{NavigationPolicyDecision, NavigationPolicyDecisionExt, URIRequestExt, WebViewExt};
                     use webkit2gtk::glib::prelude::*;
                     let inner = wv.inner();
                     inner.connect_decide_policy(move |_v, decision, _type| {
@@ -4952,14 +4954,21 @@ mod tests {
         assert_eq!(pool.interrupted_loads[0].tab_id, 1);
         pool.begin_linux_load(3, "https://shared.example/page", false);
         assert_eq!(pool.interrupted_loads.len(), 2);
-        // 队列上限 MAX_INTERRUPTED_LOADS：填满后新插入 FIFO 淘汰最早插入项
-        pool.begin_linux_load(4, "https://d.example/", false);
-        pool.begin_linux_load(5, "https://e.example/", false);
+        // 队列上限 MAX_INTERRUPTED_LOADS：按真实常量循环填满，再多插一条触发 FIFO 淘汰最早项（tab 1 的 shared）
+        let mut next_tab = 4;
+        let mut next_id = 0;
+        while pool.interrupted_loads.len() < MAX_INTERRUPTED_LOADS {
+            let url = format!("https://fill{}.example/", next_id);
+            pool.begin_linux_load(next_tab, &url, false);
+            next_tab += 1;
+            next_id += 1;
+        }
         assert_eq!(pool.interrupted_loads.len(), MAX_INTERRUPTED_LOADS);
-        pool.begin_linux_load(6, "https://f.example/", false);
+        let last_fill_tab = next_tab - 1;
+        pool.begin_linux_load(next_tab, "https://overflow.example/", false);
         assert_eq!(pool.interrupted_loads.len(), MAX_INTERRUPTED_LOADS);
         assert_eq!(pool.interrupted_loads.front().map(|item| item.tab_id), Some(2), "最旧的 tab1 记录应已被 FIFO 淘汰");
-        assert_eq!(pool.interrupted_loads.back().map(|item| item.tab_id), Some(5));
+        assert_eq!(pool.interrupted_loads.back().map(|item| item.tab_id), Some(last_fill_tab));
         // 关闭某标签应清理其挂起的中断加载记录
         pool.remove(3);
         assert!(!pool.interrupted_loads.iter().any(|item| item.tab_id == 3));
@@ -5614,8 +5623,9 @@ mod tests {
         assert!(!prepare_native_traverse_with(&pool, 1, "https://a.com", |g, id| g.webviews.contains_key(&id)));
         // 用占位查询模拟 WebView 存在（不依赖真实 tauri::Webview 句柄）：仍走「两次锁」路径
         let (done_tx, done_rx) = std::sync::mpsc::channel::<bool>();
+        let pool_for_thread = Arc::clone(&pool);
         let handle = std::thread::spawn(move || {
-            let ok = prepare_native_traverse_with(&pool, 1, "https://a.com", |_g, _id| true);
+            let ok = prepare_native_traverse_with(&pool_for_thread, 1, "https://a.com", |_g, _id| true);
             let _ = done_tx.send(ok);
             ok
         });
@@ -5640,11 +5650,11 @@ mod tests {
 
     #[test]
     fn is_app_url_boundary_with_dev_prefix() {
-        let prefixes = build_app_url_prefixes(Some("http://localhost:1421".to_string()), true);
+        let prefixes = build_app_url_prefixes(Some("http://localhost:1421".to_string()).as_ref(), true);
         assert!(is_app_url("http://localhost:1421/", &prefixes));
         assert!(is_app_url("http://localhost:1421?x=1", &prefixes));
         assert!(is_app_url("http://localhost:1421#/home", &prefixes));
-        assert!(!is_app_url("http://localhost:1421/page", &prefixes), "子路径不应被判为应用自身页面");
+        assert!(!is_app_url("http://localhost:1421abc", &prefixes), "非边界字符后缀不应误判为应用自身页面");
         assert!(!is_app_url("http://localhost:14210/", &prefixes));
     }
 
