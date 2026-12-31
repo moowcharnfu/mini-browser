@@ -26,7 +26,15 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  wait:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Delay smoke tests
+        run: sleep 60
+
   smoke:
+    needs: wait
     strategy:
       fail-fast: false
       matrix:
