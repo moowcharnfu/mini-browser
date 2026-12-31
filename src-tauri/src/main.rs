@@ -1364,6 +1364,7 @@ impl TabState {
         // 完全相同条目（含 fragment）→ 幂等更新；仅 hash 变化由原生 BF 独立条目语义压栈
         if urls_same_entry(&self.url, url) {
             self.url = url.to_string();
+            self.provisional = None;
             return;
         }
         self.push(url);
