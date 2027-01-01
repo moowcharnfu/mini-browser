@@ -3603,7 +3603,9 @@ async fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
                 lock_pool(&pool).begin_linux_load(id, &url, false);
                 navigate_main_replace(&app, &url);
             }
-            None => navigate_main_replace(&app, "about:blank"),
+            None => {
+                navigate_main_replace(&app, "about:blank");
+            }
         }
     } else {
         let res = restore_active_tab_after_clear(&app).await;
@@ -4044,7 +4046,7 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
             let clear_app = app.clone();
             let prepare_app = app.clone();
             let saved_restore = {
-                let mut g = lock_pool(&pool);
+                let g = lock_pool(&pool);
                 g.active_tab_id.and_then(|id| g.tab_url(id).map(|u| (id, u)))
             };
             let clear_res = run_browsing_data_clear_wait(
@@ -4495,6 +4497,7 @@ fn main() {
                     }
                     let url = payload.url().as_str().to_string();
                     let app = webview.app_handle().clone();
+                    let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                     let is_app_url = {
                         let pool = app.state::<Arc<Mutex<WebViewPool>>>();
                         let prefixes = lock_pool(&pool).app_url_prefixes.clone();
