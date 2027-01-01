@@ -1654,8 +1654,12 @@ struct WebViewPool {
     interrupted_loads: VecDeque<InterruptedLoad>,
     /// 递增计数：每次消费命令 nonce 自增，纳入工具栏签名防止慢页面耗尽 nonce 后工具栏永久失灵
     nonce_epoch: u64,
-    /// Linux decide_policy 观察到 BackForward 导航时置位，下一次 Started 消费后清零
-    linux_bf_hint: bool,
+    /// Linux 页内 BackForward 的下一跳 URL。decide-policy 先于 Started 到达；
+    /// 已被同一次 Started 消费后清空，不与一次性布尔 hint 串行混用。
+    linux_bf_next: Option<String>,
+    /// Linux 内部清理导航到 about:blank 时抑制加载状态机，
+    /// 避免内部恢复步骤被当成用户导航写入当前标签历史。
+    suppress_linux_load_events: bool,
     /// mac/win：由 go_back_tab/go_forward_tab 发起的原生历史导航预期 URL（一次性消费，
     /// 用于 `on_navigation` 回调时区分「本次来自后退/前进」与「新发起导航」——不靠 URL 相邻猜测）
     expected_traverse: HashMap<i32, (String, std::time::Instant)>,
@@ -1701,7 +1705,8 @@ impl WebViewPool {
             active_load: None,
             interrupted_loads: VecDeque::new(),
             nonce_epoch: 0,
-            linux_bf_hint: false,
+            linux_bf_next: None,
+            suppress_linux_load_events: false,
             expected_traverse: HashMap::new(),
             nav_seq_counter: 0,
             popup_tokens: HashMap::new(),
@@ -2082,9 +2087,15 @@ impl WebViewPool {
     }
 
     fn handle_linux_started(&mut self, url: &str) {
-        let bf = self.linux_bf_hint;
-        self.linux_bf_hint = false;
-        self.handle_linux_started_with_kind(url, bf);
+        let is_back_forward = self
+            .linux_bf_next
+            .as_deref()
+            .map(|next| urls_same_entry(next, url) || urls_equivalent(next, url))
+            .unwrap_or(false);
+        if self.linux_bf_next.is_some() {
+            self.linux_bf_next = None;
+        }
+        self.handle_linux_started_with_kind(url, is_back_forward);
     }
 
     /// Linux：处理一次 PageLoadEvent::Finished，返回需要向前端同步的 UrlPayload（仅当前活跃标签）。
@@ -3177,7 +3188,8 @@ fn finish_browsing_data_clear_state(
 
 /// 原生浏览数据清理（非阻塞投递）：真实原生删除回调携带 Result 返回。
 /// Linux/macOS/Windows 任一环节接口获取失败、投递失败、原生回调 Err/HRESULT Err 均立即回调 Err；
-/// 只有原生真实回调 Ok 才回调 Ok。Windows COM 失败额外回退 `main.clear_all_browsing_data()` 投递尝试（其结果仍不能假定为成功，除非能等回调）。
+/// 只有原生真实回调 Ok 才回调 Ok。Windows COM 链构建失败时明确失败并释放互斥，
+/// 不再调用吞掉完成结果的 wry 回退 API 造成假失败后锁仍占用。
 /// 注意：`completed` 与释放 `shared` 互斥状态在同一次触发里完成；超时由外层 Condvar::wait_timeout 处理。
 fn start_native_browsing_data_clear(app: &AppHandle, on_done: impl FnOnce(Result<(), String>) + Send + 'static) {
     let on_done = Arc::new(std::sync::Mutex::new(Some(on_done)));
@@ -3282,7 +3294,6 @@ fn start_native_browsing_data_clear(app: &AppHandle, on_done: impl FnOnce(Result
             return;
         };
         let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let main_for_fallback = main.clone();
         let callback_tx = tx.clone();
         let sent = main.with_webview(move |pv| {
             let result = unsafe {
@@ -3307,18 +3318,8 @@ fn start_native_browsing_data_clear(app: &AppHandle, on_done: impl FnOnce(Result
                     })
             };
             if let Err(e) = result {
-                // COM 调用链失败：真实调用 wry 回退接口投递，且绝不把这次尝试当成功（投递返回 Ok 也不等于已落盘）；
-                // 回退无完成回调，因此这里向用户返回明确失败/部分回退未确认提示，由后端超时不释放底层互斥兜底
                 error_log!("[clear] WebView2 native ClearBrowsingDataAll failed: {}", e);
-                let fallback = main_for_fallback.clear_all_browsing_data();
-                match fallback {
-                    Ok(()) => {
-                        let _ = tx.send(Err("WebView2 原生完成回调不可用，已触发兜底清理但无法确认落盘结果，请重试".to_string()));
-                    }
-                    Err(fe) => {
-                        let _ = tx.send(Err(format!("WebView2 清理与兜底清理均失败: {}; {}", e, fe)));
-                    }
-                }
+                let _ = tx.send(Err(format!("WebView2 原生清理调用链失败: {}", e)));
             }
         });
         if sent.is_err() {
@@ -3526,13 +3527,26 @@ async fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
 
     let clear_app = app.clone();
     let prepare_app = app.clone();
-    let clear_result = tauri::async_runtime::spawn_blocking(move || {
+    let linux_restore = if cfg!(target_os = "linux") {
+        let mut g = lock_pool(&pool);
+        g.active_tab_id.map(|id| {
+            let url = g.tab_url(id).unwrap_or_else(|| "about:blank".to_string());
+            (id, url)
+        })
+    } else {
+        None
+    };
+    let clear_join = tauri::async_runtime::spawn_blocking(move || {
         run_browsing_data_clear_wait(
             &clear_app,
             BROWSING_DATA_CLEAR_TIMEOUT + CLEAR_LATE_CALLBACK_GRACE,
             false,
             move || {
                 if cfg!(target_os = "linux") {
+                    {
+                        let shared_pool = prepare_app.state::<Arc<Mutex<WebViewPool>>>();
+                        lock_pool(&shared_pool).suppress_linux_load_events = true;
+                    }
                     navigate_main_replace(&prepare_app, "about:blank");
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 } else {
@@ -3541,8 +3555,12 @@ async fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
             },
         )
     })
-    .await
-    .map_err(|e| format!("清理任务异常: {}", e))?;
+    .await;
+    if cfg!(target_os = "linux") {
+        let mut g = lock_pool(&pool);
+        g.suppress_linux_load_events = false;
+    }
+    let clear_result = clear_join.map_err(|e| format!("清理任务异常: {}", e))?;
 
     match clear_result {
         Ok(Ok(())) => {}
@@ -3572,15 +3590,21 @@ async fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
 
     if cfg!(target_os = "linux") {
         let restore = {
-            let mut g = lock_pool(&pool);
-            g.active_tab_id.map(|id| {
-                let url = g.tab_url(id).unwrap_or_else(|| "about:blank".to_string());
-                g.begin_linux_load(id, &url, false);
-                url
+            linux_restore.clone().or_else(|| {
+                let mut g = lock_pool(&pool);
+                g.active_tab_id.map(|id| {
+                    let url = g.tab_url(id).unwrap_or_else(|| "about:blank".to_string());
+                    (id, url)
+                })
             })
         };
-        let url = restore.unwrap_or_else(|| "about:blank".to_string());
-        navigate_main_replace(&app, &url);
+        match restore {
+            Some((id, url)) => {
+                lock_pool(&pool).begin_linux_load(id, &url, false);
+                navigate_main_replace(&app, &url);
+            }
+            None => navigate_main_replace(&app, "about:blank"),
+        }
     } else {
         let res = restore_active_tab_after_clear(&app).await;
         lock_pool(&pool).browsing_data_clearing_ui = false;
@@ -4019,16 +4043,19 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
         "__mb_clear_cache" => {
             let clear_app = app.clone();
             let prepare_app = app.clone();
-            let saved_restore = lock_pool(&pool).active_tab_id.and_then(|id| {
-                let pool_ref = app.state::<Arc<Mutex<WebViewPool>>>();
-                let g = lock_pool(&pool_ref);
-                g.tab_url(id).map(|u| (id, u))
-            });
+            let saved_restore = {
+                let mut g = lock_pool(&pool);
+                g.active_tab_id.and_then(|id| g.tab_url(id).map(|u| (id, u)))
+            };
             let clear_res = run_browsing_data_clear_wait(
                 &clear_app,
                 BROWSING_DATA_CLEAR_TIMEOUT + CLEAR_LATE_CALLBACK_GRACE,
                 false,
                 move || {
+                    {
+                        let shared_pool = prepare_app.state::<Arc<Mutex<WebViewPool>>>();
+                        lock_pool(&shared_pool).suppress_linux_load_events = true;
+                    }
                     navigate_main_replace(&prepare_app, "about:blank");
                     std::thread::sleep(std::time::Duration::from_millis(120));
                 },
@@ -4048,6 +4075,10 @@ fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
                     // 底层超时仍在删除时不恢复旧页面；互斥本来被占时也未跳空白页，当前页面保持原样
                     return;
                 }
+            }
+            {
+                let mut g = lock_pool(&pool);
+                g.suppress_linux_load_events = false;
             }
             if let Some((id, _)) = &saved_restore {
                 let pool = app.state::<Arc<Mutex<WebViewPool>>>();
@@ -4470,6 +4501,12 @@ fn main() {
                         is_app_url(&url, &prefixes)
                     };
 
+                    // 清理操作主动跳转 about:blank 是内部恢复步骤，不是用户导航；
+                    // 只吞掉本次 Started/Finished，不覆盖活跃标签的权威 URL。
+                    if lock_pool(&pool).suppress_linux_load_events {
+                        return;
+                    }
+
                     // 记录最近页面 URL：部分站点 load 事件不触发时，靠它定位当前页面做兜底注入
                     // 协议跳板（about:blank?__mb_*）不是真实页面，排除掉
                     if !is_app_url && parse_command(&url).is_none() {
@@ -4601,8 +4638,9 @@ fn main() {
                 install_macos_media_permission_for_webview_handle(&main_wv);
             }
 
-            // Linux：挂只读 decide_policy 处理器读取 navigation_type()==BackForward（wry 把 BackForward 的 type 丢弃了），
-            // 返回 false 不接管策略决策（交还原有 Tauri/wry handler 决定 use/ignore），只置一次性 hint 供下一次 Started 对齐游标。
+            // Linux：wry 的 decide_policy 处理器固定返回 true，会短路后续 handler；
+            // 先挂本处理器，让 GTK 信号按连接顺序先观察 BackForward，再交回 wry 决策。
+            // URL 与 Started 匹配才消费 hint；未消费的下一跳在下一次 Started 清空。
             #[cfg(target_os = "linux")]
             if let Some(main_wv) = app.handle().get_webview("main") {
                 let pool_for_bf = app.state::<Arc<Mutex<WebViewPool>>>().inner().clone();
@@ -4615,14 +4653,8 @@ fn main() {
                             if let Some(action) = nav.navigation_action() {
                                 if action.navigation_type() == webkit2gtk::NavigationType::BackForward {
                                     let mut g = lock_pool(&pool_for_bf);
-                                    if let Some(owner) = g.active_tab_id {
-                                        g.linux_bf_hint = true;
-                                        if let Some(u) = action.request().and_then(|r| r.uri()).map(|s| s.to_string()) {
-                                            let is_prov_none = g.tabs.get(&owner).map(|t| t.provisional.is_none()).unwrap_or(false);
-                                            if is_prov_none {
-                                                g.align_native_traverse(owner, &u);
-                                            }
-                                        }
+                                    if let Some(u) = action.request().and_then(|r| r.uri()).map(|s| s.to_string()) {
+                                        g.linux_bf_next = Some(u);
                                     }
                                 }
                             }
@@ -4646,6 +4678,10 @@ fn main() {
                         if !CLOSE_CLEANUP_STARTED.swap(true, Ordering::SeqCst) {
                             let _ = close_all_child_webviews(&close_app);
                             if cfg!(target_os = "linux") {
+                                {
+                                    let shared_pool = close_app.state::<Arc<Mutex<WebViewPool>>>();
+                                    lock_pool(&shared_pool).suppress_linux_load_events = true;
+                                }
                                 navigate_main_replace(&close_app, "about:blank");
                             }
                             let wait_app = close_app.clone();
@@ -4929,6 +4965,41 @@ mod tests {
         assert_eq!(pool.tabs[&1].history_index, 0, "页内后退应移动游标而非 push 新历史");
         assert_eq!(pool.tabs[&1].history, vec!["https://a.example/1", "https://a.example/2"]);
         assert_eq!(pool.tabs[&1].can_forward(), true);
+    }
+
+    #[test]
+    fn linux_back_forward_next_url_matches_started_and_stale_next_does_not_leak() {
+        // 对照组：无 linux_bf_next 时普通链接回旧 URL 必须压新栈（证明保护不是永真）
+        let mut pool = WebViewPool::new();
+        pool.insert_tab_only(1, "https://a.example/");
+        pool.begin_linux_load(1, "https://b.example/", true);
+        pool.handle_linux_started("https://b.example/");
+        pool.handle_linux_finished("https://b.example/");
+        pool.begin_linux_load(1, "https://a.example/", true);
+        pool.handle_linux_started_with_kind("https://a.example/", false);
+        pool.handle_linux_finished("https://a.example/");
+        assert_eq!(pool.tabs[&1].history_index, 2);
+
+        // decide_policy 先观察到 BackForward 目标 URL，随后 Started 命中同一 URL：必须移动游标且不残留 next
+        let mut pool = WebViewPool::new();
+        pool.insert_tab_only(1, "https://a.example/");
+        pool.begin_linux_load(1, "https://b.example/", true);
+        pool.handle_linux_started("https://b.example/");
+        pool.handle_linux_finished("https://b.example/");
+        pool.linux_bf_next = Some("https://a.example/".to_string());
+        pool.handle_linux_started("https://a.example/");
+        pool.handle_linux_finished("https://a.example/");
+        assert_eq!(pool.tabs[&1].history_index, 0);
+        assert!(pool.linux_bf_next.is_none());
+
+        // 陈旧 next 不会被无关 Started 误触发，且在下一次 Started 后清空
+        let mut pool = WebViewPool::new();
+        pool.insert_tab_only(1, "https://a.example/");
+        pool.linux_bf_next = Some("https://a.example/".to_string());
+        pool.begin_linux_load(1, "https://other.example/", true);
+        pool.handle_linux_started("https://other.example/");
+        assert_eq!(pool.tabs[&1].history_index, 1);
+        assert!(pool.linux_bf_next.is_none());
     }
 
     #[test]

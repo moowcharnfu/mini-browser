@@ -27,6 +27,7 @@ chat/
 
 # Claude Code
 .claude/
+.box-agent/
 
 # Cargo 本地配置
 .cargo/config.toml
