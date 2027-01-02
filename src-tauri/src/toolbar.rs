@@ -2,7 +2,6 @@ use std::sync::{Arc, Mutex};
 
 use tauri::AppHandle;
 
-use crate::commands::{active_tab_url, navigate_main_replace};
 use crate::clearing::{run_browsing_data_clear_wait, begin_clear_ui_restore, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE};
 use crate::log::redact_url;
 use crate::popup::open_popup_tab;
@@ -16,6 +15,8 @@ use crate::state::{
     NEXT_TAB_ID, display_url, js_string_literal, lock_pool, lock_settings, native_popup_enabled, TabInfo, WebViewPool, MAX_TABS,
 };
 use crate::url_utils::{normalize_url_input, urls_equivalent, urls_same_entry};
+use crate::state_actions::active_tab_url;
+use crate::webview_actions::navigate_main_replace;
 
 /// Linux 工具栏注入：把当前标签状态写进页面并重建工具栏
 /// 页面加载完成时调用；load 事件不触发的页面由周期性兜底线程补注入

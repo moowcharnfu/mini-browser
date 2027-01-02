@@ -11,9 +11,12 @@ mod scripts;
 mod security;
 mod settings;
 mod state;
+mod state_actions;
 mod toolbar;
 mod url_utils;
+mod webview_actions;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tauri::{
@@ -23,9 +26,10 @@ use tauri::{
 
 use clearing::{close_all_child_webviews, run_exit_browsing_data_clear, EXIT_CLEANUP_TIMEOUT};
 use commands::{
-    activate_tab, clear_browsing_data, close_tab, create_tab, go_back_tab, go_forward_tab, navigate_main_replace,
-    navigate_to_url, open_devtools_tab, reload_tab, resize_content_area, close_webview_devtools,
+    activate_tab, clear_browsing_data, close_tab, create_tab, go_back_tab, go_forward_tab,
+    navigate_to_url, open_devtools_tab, reload_tab, resize_content_area,
 };
+use state_actions::active_tab_url;
 use platform::{apply_platform_window_args, install_media_permission, on_linux_decide_policy};
 use popup::{close_native_popup_windows, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
 use security::{
@@ -37,6 +41,7 @@ use url_utils::is_navigation_url_allowed;
 use settings::{get_settings, set_settings, SessionSettings};
 use state::{lock_pool, lock_settings, WebViewPool};
 use toolbar::{inject_toolbar, try_dispatch_linux_command, start_linux_command_worker};
+use webview_actions::{close_webview_devtools, navigate_main_replace};
 
 static CLOSE_CLEANUP_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CLOSE_CLEANUP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

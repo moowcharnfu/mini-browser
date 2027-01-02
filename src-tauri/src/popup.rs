@@ -6,6 +6,8 @@ use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 use crate::log::redact_url;
 use crate::platform::{apply_platform_window_args, install_media_permission};
 use crate::security::{app_scripts_allowed_for, popup_rate_limit_allow};
+use crate::state_actions::active_tab_url;
+use crate::webview_actions::navigate_main_replace;
 use crate::state::native_popup_enabled;
 use crate::state::{lock_pool, NEXT_TAB_ID, MAX_NATIVE_POPUP_WINDOWS, WebViewPool};
 use crate::url_utils::{is_blob_with_http_origin, normalize_url_input, urls_equivalent};

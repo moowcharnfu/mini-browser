@@ -4,8 +4,8 @@ use std::sync::{Arc, Mutex};
 use tauri::AppHandle;
 
 use crate::platform::clear::native_browsing_data_clear;
-use crate::commands::close_webview_devtools;
 use crate::state::{lock_pool, WebViewPool};
+use crate::webview_actions::close_webview_devtools;
 
 pub(crate) const BROWSING_DATA_CLEAR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
 pub(crate) const EXIT_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);

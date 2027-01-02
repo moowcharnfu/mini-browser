@@ -19,42 +19,18 @@ use crate::security::{
     parse_command, parse_command_nonce, parse_command_token, constant_time_eq, popup_rate_limit_allow,
 };
 use crate::state::native_popup_enabled;
+use crate::state_actions::active_tab_url;
 use crate::settings::SessionSettings;
+use crate::webview_actions::{close_webview_devtools, navigate_main, navigate_main_replace};
 use crate::url_utils::{normalize_url_input, urls_equivalent, urls_same_entry};
 use crate::state::{
     CREATE_LOCK, NEXT_TAB_ID, js_string_literal, lock_pool, lock_settings, ActivateResult, LoadingPayload, TabInfo, UrlPayload, WebViewPool, MAX_TABS,
 };
 
-/// 取当前激活标签的 URL（用于协议命令被拒绝后恢复页面）
-pub(crate) fn active_tab_url(app: &AppHandle) -> String {
-    let pool = app.state::<Arc<Mutex<WebViewPool>>>();
-    let g = lock_pool(&pool);
-    g.active_tab_id
-        .and_then(|id| g.tab_url(id))
-        .unwrap_or_else(|| "about:blank".to_string())
-}
-
 /// 生成协议命令会话 token：CSPRNG 128 位随机数（getrandom 直读系统熵源）
 /// 不用时间戳/PID/栈地址拼凑——那些对能读 /proc 的本地攻击者可预测
 /// 熵源不可用时返回 None（调用方禁用协议命令校验放行→改为全拒），不 panic：
 /// 低资源/受限环境降级为"工具栏命令全部失效"优于应用崩溃
-/// 主 webview 导航：Linux 工具栏方案唯一的页面切换通道。返回 eval 是否投递成功。
-pub(crate) fn navigate_main(app: &AppHandle, url: &str) -> bool {
-    if let Some(wv) = app.get_webview_window("main") {
-        return wv.eval(format!("window.location.href = {};", js_string_literal(url))).is_ok();
-    }
-    false
-}
-
-/// 主 webview 导航（替换当前历史条目）
-/// Linux 协议命令用此方式，避免 about:blank 跳转残留在 webview 历史里
-pub(crate) fn navigate_main_replace(app: &AppHandle, url: &str) -> bool {
-    if let Some(wv) = app.get_webview_window("main") {
-        return wv.eval(format!("window.location.replace({});", js_string_literal(url))).is_ok();
-    }
-    false
-}
-
 /// 按 tab 执行 JS：Linux 无子 webview，统一在主窗口执行；其他平台在子 webview 执行
 /// 句柄在锁内取出，eval 放到锁外，避免持锁做 UI 调用
 pub(crate) fn eval_tab_js(app: &AppHandle, tab_id: i32, js: &str) -> bool {
@@ -636,14 +612,6 @@ pub(crate) async fn navigate_tab_url(tab_id: i32, url: &str, app: &AppHandle) ->
         (g.content_x, g.content_y, g.content_width, g.content_height)
     };
     create_tab(tab_id, url.to_string(), cx, cy, cw, ch, None, app.clone()).await
-}
-
-/// 关闭子 WebView 的 DevTools（尽力而为）：macOS/Linux 为真实关闭；Windows wry close_devtools 为空实现，
-/// 这里不假装能关闭，切标签/淘汰路径不依赖它保证视图正确。
-pub(crate) fn close_webview_devtools(webview: &tauri::Webview) {
-    if !cfg!(target_os = "windows") {
-        webview.close_devtools();
-    }
 }
 
 /// 处理工具栏前进/后退：修复同一线程重入 pool 互斥锁死锁，并区分原生 BF 可用与容器重建两种路径。
