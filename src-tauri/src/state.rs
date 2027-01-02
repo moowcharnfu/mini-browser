@@ -3,7 +3,7 @@ use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 
-use crate::security::{generate_command_token, parse_command, is_app_url};
+use crate::security::{generate_command_token, parse_command, is_app_url, NONCE_BATCH_SIZE};
 use crate::settings::SessionSettings;
 use crate::url_utils::{urls_equivalent, urls_same_entry, urls_same_origin};
 

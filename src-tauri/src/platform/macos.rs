@@ -1,5 +1,7 @@
 //! macOS 专属：WKWebView 媒体捕获权限策略（把 wry 硬编码的 Grant 改为 Prompt）。
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use tauri::{Manager, Webview, WebviewWindow};
 
 

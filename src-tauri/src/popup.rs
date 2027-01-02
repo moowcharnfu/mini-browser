@@ -1,7 +1,11 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Manager, NewWindowResponse, WebviewUrl, WebviewWindowBuilder};
+use tauri::{
+    webview::NewWindowResponse, AppHandle, Manager, WebviewUrl, WebviewWindowBuilder,
+};
+
+use crate::platform::install_media_permission;
 
 use crate::log::redact_url;
 use crate::platform::apply_platform_window_args;

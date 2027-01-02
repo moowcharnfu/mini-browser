@@ -37,6 +37,13 @@ pub(crate) fn close_devtools(webview: &tauri::Webview) {
 
 /// Linux：wry 的 decide_policy 处理器固定返回 true 会短路后续 handler；
 /// 先挂本处理器观察 BackForward 导航类型，把下一跳 URL 交给 Linux 历史状态机。
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn on_linux_decide_policy(
+    _main_wv: &tauri::Webview,
+    _pool: std::sync::Arc<std::sync::Mutex<crate::state::WebViewPool>>,
+    ) {
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn on_linux_decide_policy(
     main_wv: &tauri::Webview,

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::clearing::NATIVE_CLEAR_CALLBACK_TIMEOUT;
 
