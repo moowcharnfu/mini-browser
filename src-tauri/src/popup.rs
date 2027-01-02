@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
+use crate::log::redact_url;
 use crate::platform::{apply_platform_window_args, install_media_permission};
 use crate::security::{app_scripts_allowed_for, popup_rate_limit_allow};
 use crate::state::native_popup_enabled;

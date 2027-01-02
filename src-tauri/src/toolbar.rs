@@ -4,6 +4,7 @@ use tauri::AppHandle;
 
 use crate::commands::{active_tab_url, navigate_main_replace};
 use crate::clearing::{run_browsing_data_clear_wait, begin_clear_ui_restore, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE};
+use crate::log::redact_url;
 use crate::popup::open_popup_tab;
 use crate::scripts::{CTX_MENU_SCRIPT, CTX_MENU_REMOVE_SCRIPT, TOOLBAR_SCRIPT};
 use crate::security::{
