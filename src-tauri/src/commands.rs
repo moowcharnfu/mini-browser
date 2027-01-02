@@ -1,14 +1,18 @@
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl};
+use tauri::{
+    webview::{NewWindowResponse, PageLoadEvent},
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, WebviewBuilder, WebviewUrl,
+};
 
 use crate::clearing::{
     BROWSING_DATA_CLEARING,
     begin_clear_ui_restore, browsing_data_clear_state, close_all_child_webviews, run_browsing_data_clear_wait,
     run_exit_browsing_data_clear, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE,
 };
+use crate::log::redact_url;
 use crate::platform::{apply_platform_webview_args, install_media_permission, open_devtools, close_devtools, on_linux_decide_policy};
-use crate::popup::{issue_popup_token, open_native_popup_window, popup_target_allowed, source_popup_host, consume_popup_token, PopupPayload};
+use crate::popup::{allow_download_event, issue_popup_token, open_native_popup_window, popup_target_allowed, source_popup_host, consume_popup_token, PopupPayload};
 use crate::scripts::{CTX_MENU_SCRIPT, POPUP_SCRIPT, POPUP_IFRAME_SCRIPT, TOOLBAR_SCRIPT};
 use crate::security::{
     app_scripts_allowed_for, consume_command_nonce, is_app_url, issue_command_nonces, generate_command_token,
@@ -16,7 +20,7 @@ use crate::security::{
 };
 use crate::state::native_popup_enabled;
 use crate::settings::SessionSettings;
-use crate::url_utils::normalize_url_input;
+use crate::url_utils::{normalize_url_input, urls_equivalent, urls_same_entry};
 use crate::state::{
     CREATE_LOCK, NEXT_TAB_ID, js_string_literal, lock_pool, lock_settings, ActivateResult, LoadingPayload, TabInfo, UrlPayload, WebViewPool, MAX_TABS,
 };
