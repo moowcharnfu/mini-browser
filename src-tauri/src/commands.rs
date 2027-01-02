@@ -1,3 +1,4 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tauri::{
@@ -6,25 +7,19 @@ use tauri::{
 };
 
 use crate::clearing::{
-    BROWSING_DATA_CLEARING,
-    begin_clear_ui_restore, browsing_data_clear_state, close_all_child_webviews, run_browsing_data_clear_wait,
-    run_exit_browsing_data_clear, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE,
+    begin_clear_ui_restore, browsing_data_clear_state, close_all_child_webviews, is_browsing_data_clearing,
+    run_browsing_data_clear_wait, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE,
 };
 use crate::log::redact_url;
-use crate::platform::{apply_platform_webview_args, install_media_permission, open_devtools, close_devtools, on_linux_decide_policy};
+use crate::platform::{apply_platform_webview_args, install_media_permission};
 use crate::popup::{allow_download_event, issue_popup_token, open_native_popup_window, popup_target_allowed, source_popup_host, consume_popup_token, PopupPayload};
-use crate::scripts::{CTX_MENU_SCRIPT, POPUP_SCRIPT, POPUP_IFRAME_SCRIPT, TOOLBAR_SCRIPT};
-use crate::security::{
-    app_scripts_allowed_for, consume_command_nonce, is_app_url, issue_command_nonces, generate_command_token,
-    parse_command, parse_command_nonce, parse_command_token, constant_time_eq, popup_rate_limit_allow,
-};
+use crate::scripts::{CTX_MENU_REMOVE_SCRIPT, CTX_MENU_SCRIPT, POPUP_SCRIPT, POPUP_IFRAME_SCRIPT};
+use crate::security::{app_scripts_allowed_for, popup_rate_limit_allow};
 use crate::state::native_popup_enabled;
-use crate::state_actions::active_tab_url;
-use crate::settings::SessionSettings;
 use crate::webview_actions::{close_webview_devtools, navigate_main, navigate_main_replace};
-use crate::url_utils::{normalize_url_input, urls_equivalent, urls_same_entry};
+use crate::url_utils::{is_navigation_url_allowed, normalize_url_input, urls_equivalent, urls_same_entry};
 use crate::state::{
-    CREATE_LOCK, NEXT_TAB_ID, js_string_literal, lock_pool, lock_settings, ActivateResult, LoadingPayload, TabInfo, UrlPayload, WebViewPool, MAX_TABS,
+    CREATE_LOCK, lock_pool, ActivateResult, LoadingPayload, UrlPayload, WebViewPool, MAX_TABS,
 };
 
 /// 生成协议命令会话 token：CSPRNG 128 位随机数（getrandom 直读系统熵源）
@@ -917,7 +912,7 @@ pub(crate) async fn clear_browsing_data(app: AppHandle) -> Result<(), String> {
     {
         let shared = browsing_data_clear_state();
         let state = shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.in_flight || BROWSING_DATA_CLEARING.load(Ordering::SeqCst) {
+        if state.in_flight || is_browsing_data_clearing() {
             return Err("已有清理任务正在进行，请稍后再试".to_string());
         }
     }

@@ -1,8 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
-use tauri::AppHandle;
-
 use crate::state::WebViewPool;
 
 /// 弹窗频控窗口：10 秒内最多允许 5 次 window.open
@@ -19,11 +17,11 @@ static POPUP_RATE_STATE: std::sync::OnceLock<Mutex<PopUpRateState>> = std::sync:
 #[derive(Default)]
 pub(crate) struct PopUpRateState {
     /// host → (窗口起点, 计数)
-    per_host: HashMap<String, (std::time::Instant, u32)>,
+    pub(crate) per_host: HashMap<String, (std::time::Instant, u32)>,
     /// host 插入顺序（配合 per_host 做 FIFO 驱逐；桶重建时压入队尾）
-    host_order: VecDeque<String>,
+    pub(crate) host_order: VecDeque<String>,
     /// 进程总配额
-    total: Option<(std::time::Instant, u32)>,
+    pub(crate) total: Option<(std::time::Instant, u32)>,
 }
 
 /// host 桶硬上限（内存兜底）

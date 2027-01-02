@@ -3,7 +3,7 @@ use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
 
-use crate::state::{lock_pool, lock_settings};
+use crate::state::lock_settings;
 
 /// 设置持久化文件路径：<app_data_dir>/settings.json
 /// 读取失败/不存在按默认值处理（设置丢失可接受，不阻塞启动）
@@ -137,6 +137,7 @@ pub(crate) fn rename_settings_atomic(tmp: &std::path::Path, dst: &std::path::Pat
 }
 
 pub(crate) fn save_settings_to_disk(app: &AppHandle, settings: &SessionSettings) -> Result<(), String> {
+    static SETTINGS_SAVE_LOCK: Mutex<()> = Mutex::new(());
     let path = settings_file_path(app).ok_or_else(|| "无法解析设置存储目录".to_string())?;
     let dir = path.parent().ok_or_else(|| "设置路径无父目录".to_string())?;
     let _process_guard = SETTINGS_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());

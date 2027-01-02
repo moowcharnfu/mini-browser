@@ -1,21 +1,22 @@
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use tauri::{AppHandle, Manager};
 
-use crate::clearing::{run_browsing_data_clear_wait, begin_clear_ui_restore, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE};
+use crate::clearing::{run_browsing_data_clear_wait, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE};
 use crate::log::redact_url;
 use crate::popup::open_popup_tab;
 use crate::scripts::{CTX_MENU_SCRIPT, CTX_MENU_REMOVE_SCRIPT, TOOLBAR_SCRIPT};
 use crate::platform::open_devtools;
 use crate::security::{
-    app_scripts_allowed_for, constant_time_eq, consume_command_nonce, is_app_url, issue_command_nonces, parse_command,
-    parse_command_token, parse_command_nonce, popup_rate_limit_allow,
+    app_scripts_allowed_for, constant_time_eq, consume_command_nonce, issue_command_nonces, parse_command,
+    parse_command_token, parse_command_nonce,
 };
 use crate::settings::{apply_settings_and_persist, SessionSettings};
 use crate::state::{
     NEXT_TAB_ID, display_url, js_string_literal, lock_pool, lock_settings, native_popup_enabled, TabInfo, WebViewPool, MAX_TABS,
 };
-use crate::url_utils::{normalize_url_input, urls_equivalent, urls_same_entry};
+use crate::url_utils::normalize_url_input;
 use crate::state_actions::active_tab_url;
 use crate::webview_actions::navigate_main_replace;
 
@@ -372,7 +373,9 @@ pub(crate) fn handle_linux_command(app: &AppHandle, key: &str, value: &str) {
         }
         "__mb_devtools" => {
             if let Some(wv) = app.get_webview_window("main") {
-                crate::platform::open_devtools(&wv);
+                if let Some(webview) = wv.get_webview(wv.label()) {
+                    crate::platform::open_devtools(&webview);
+                }
             }
             LinuxCommandEffect::RefreshToolbar
         }

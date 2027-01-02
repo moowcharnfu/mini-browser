@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 
 use tauri::{
     webview::{NewWindowResponse, PageLoadEvent},
-    AppHandle, Emitter, Manager, WindowEvent,
+    Emitter, Manager, WindowEvent,
 };
 
 use clearing::{close_all_child_webviews, run_exit_browsing_data_clear, EXIT_CLEANUP_TIMEOUT};
@@ -30,12 +30,9 @@ use commands::{
     navigate_to_url, open_devtools_tab, reload_tab, resize_content_area,
 };
 use state_actions::active_tab_url;
-use platform::{apply_platform_window_args, install_media_permission, on_linux_decide_policy};
-use popup::{allow_download_event, close_native_popup_windows, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
-use security::{
-    app_scripts_allowed_for, generate_command_token, is_app_url,
-    parse_command, popup_rate_limit_allow,
-};
+use platform::{apply_platform_window_args, on_linux_decide_policy};
+use popup::{allow_download_event, close_native_popup_windows, issue_popup_token, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
+use security::{build_app_url_prefixes, is_app_url, parse_command, popup_rate_limit_allow};
 use state::native_popup_enabled;
 use log::redact_url;
 use url_utils::is_navigation_url_allowed;
@@ -43,6 +40,7 @@ use settings::{get_settings, load_settings_from_disk, set_settings, SessionSetti
 use state::{lock_pool, lock_settings, WebViewPool};
 use toolbar::{inject_toolbar, try_dispatch_linux_command, start_linux_command_worker};
 use webview_actions::{close_webview_devtools, navigate_main_replace};
+use tauri::WebviewWindowBuilder;
 
 static CLOSE_CLEANUP_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static CLOSE_CLEANUP_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

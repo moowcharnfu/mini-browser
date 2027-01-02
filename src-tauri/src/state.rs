@@ -1,10 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::AtomicI32;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use tauri::AppHandle;
 
-use crate::security::{consume_command_nonce, issue_command_nonces, parse_command, is_app_url, NONCE_BATCH_SIZE};
+use crate::security::{generate_command_token, parse_command, is_app_url};
 use crate::settings::SessionSettings;
 use crate::url_utils::{urls_equivalent, urls_same_entry, urls_same_origin};
 

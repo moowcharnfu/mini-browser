@@ -17,8 +17,12 @@ static BROWSING_DATA_CLEAR_STATE: std::sync::OnceLock<Arc<(Mutex<ClearSharedStat
 static BROWSING_DATA_CLEARING: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct ClearSharedState {
-    in_flight: bool,
+    pub(crate) in_flight: bool,
     last_result: Option<Result<(), String>>,
+}
+
+pub(crate) fn is_browsing_data_clearing() -> bool {
+    BROWSING_DATA_CLEARING.load(Ordering::SeqCst)
 }
 
 pub(crate) fn browsing_data_clear_state() -> &'static Arc<(Mutex<ClearSharedState>, std::sync::Condvar)> {

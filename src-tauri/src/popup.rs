@@ -1,16 +1,18 @@
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, NewWindowResponse, WebviewUrl, WebviewWindowBuilder};
 
 use crate::log::redact_url;
-use crate::platform::{apply_platform_window_args, install_media_permission};
+use crate::platform::apply_platform_window_args;
 use crate::security::{app_scripts_allowed_for, popup_rate_limit_allow};
 use crate::state_actions::active_tab_url;
 use crate::webview_actions::navigate_main_replace;
 use crate::state::native_popup_enabled;
 use crate::state::{lock_pool, NEXT_TAB_ID, MAX_NATIVE_POPUP_WINDOWS, WebViewPool};
-use crate::url_utils::{is_blob_with_http_origin, normalize_url_input, urls_equivalent};
+use crate::state::MAX_TABS;
+use crate::scripts::CTX_MENU_SCRIPT;
+use crate::url_utils::{is_blob_with_http_origin, is_popup_navigation_url_allowed, normalize_url_input, urls_equivalent};
 
 /// 弹窗（window.open）转应用内标签页
 /// Linux 上 React 界面在首次导航后已不存在，由 Rust 直接建 tab 并导航主 webview
