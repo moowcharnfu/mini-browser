@@ -1,14 +1,15 @@
 use std::sync::{Arc, Mutex};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::clearing::{run_browsing_data_clear_wait, begin_clear_ui_restore, BROWSING_DATA_CLEAR_TIMEOUT, CLEAR_LATE_CALLBACK_GRACE};
 use crate::log::redact_url;
 use crate::popup::open_popup_tab;
 use crate::scripts::{CTX_MENU_SCRIPT, CTX_MENU_REMOVE_SCRIPT, TOOLBAR_SCRIPT};
+use crate::platform::open_devtools;
 use crate::security::{
-    app_scripts_allowed_for, constant_time_eq, consume_command_nonce, is_app_url, parse_command, parse_command_token,
-    parse_command_nonce, popup_rate_limit_allow,
+    app_scripts_allowed_for, constant_time_eq, consume_command_nonce, is_app_url, issue_command_nonces, parse_command,
+    parse_command_token, parse_command_nonce, popup_rate_limit_allow,
 };
 use crate::settings::{apply_settings_and_persist, SessionSettings};
 use crate::state::{

@@ -1,7 +1,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 use crate::platform::clear::native_browsing_data_clear;
 use crate::state::{lock_pool, WebViewPool};

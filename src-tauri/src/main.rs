@@ -31,14 +31,15 @@ use commands::{
 };
 use state_actions::active_tab_url;
 use platform::{apply_platform_window_args, install_media_permission, on_linux_decide_policy};
-use popup::{close_native_popup_windows, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
+use popup::{allow_download_event, close_native_popup_windows, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
 use security::{
     app_scripts_allowed_for, generate_command_token, is_app_url,
     parse_command, popup_rate_limit_allow,
 };
 use state::native_popup_enabled;
+use log::redact_url;
 use url_utils::is_navigation_url_allowed;
-use settings::{get_settings, set_settings, SessionSettings};
+use settings::{get_settings, load_settings_from_disk, set_settings, SessionSettings};
 use state::{lock_pool, lock_settings, WebViewPool};
 use toolbar::{inject_toolbar, try_dispatch_linux_command, start_linux_command_worker};
 use webview_actions::{close_webview_devtools, navigate_main_replace};
@@ -367,7 +368,7 @@ mod tests {
     use crate::commands::prepare_native_traverse_with;
     use crate::log::redact_url;
     use crate::popup::{popup_target_allowed, MAX_POPUP_TOKENS};
-    use crate::scripts::POPUP_IFRAME_SCRIPT;
+    use crate::scripts::{POPUP_IFRAME_SCRIPT, POPUP_SCRIPT};
     use crate::security::{
         build_app_url_prefixes, constant_time_eq, consume_command_nonce, generate_command_token, is_app_url, is_file_url,
         issue_command_nonces, parse_command, parse_command_nonce, parse_command_token, popup_rate_allow, scripts_allowed_for_url,
@@ -1291,11 +1292,11 @@ mod tests {
 
     #[test]
     fn popup_script_blocks_cross_origin_script_and_requires_nonce() {
-        assert!(super::POPUP_IFRAME_SCRIPT.contains("if(!e.isTrusted)return"));
-        assert!(!super::POPUP_IFRAME_SCRIPT.contains("window.open="));
-        assert!(super::POPUP_SCRIPT.contains("e.origin==='null'"));
-        assert!(super::POPUP_SCRIPT.contains("seen.has(d.nonce)"));
-        assert!(super::POPUP_SCRIPT.contains("u.protocol!=='http:'&&u.protocol!=='https:'"));
+        assert!(POPUP_IFRAME_SCRIPT.contains("if(!e.isTrusted)return"));
+        assert!(!POPUP_IFRAME_SCRIPT.contains("window.open="));
+        assert!(POPUP_SCRIPT.contains("e.origin==='null'"));
+        assert!(POPUP_SCRIPT.contains("seen.has(d.nonce)"));
+        assert!(POPUP_SCRIPT.contains("u.protocol!=='http:'&&u.protocol!=='https:'"));
         let _ = MAX_TABS;
         let _ = parse_command_token;
     }
