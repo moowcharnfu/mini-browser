@@ -30,7 +30,7 @@ use commands::{
     navigate_to_url, open_devtools_tab, reload_tab, resize_content_area,
 };
 use state_actions::active_tab_url;
-use platform::{apply_platform_window_args, on_linux_decide_policy};
+use platform::{apply_platform_window_args, install_media_permission, on_linux_decide_policy};
 use popup::{allow_download_event, close_native_popup_windows, issue_popup_token, open_native_popup_window, open_popup_tab, popup_target_allowed, PopupPayload};
 use security::{build_app_url_prefixes, is_app_url, parse_command, popup_rate_limit_allow};
 use state::native_popup_enabled;
